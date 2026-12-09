@@ -8,6 +8,17 @@ It is versioned independently of the `svc-notifier` service crate.
 
 ## [Unreleased]
 
+## 0.4.0 - 2026-12-09
+
+### Changed
+
+- **Bump `br-util-nats-fabric` `v1.3.0` -> `br-util-nats-fabric/v0.1.0`**, the
+  `br-core-integration` dev-dependency to `br-core-integration/v0.1.0` and
+  `br-test-harness` `v1.2.0` -> `br-test-harness/v0.2.0` (per-crate tags, with
+  `version` beside each). `Fabric`, `EventMetadata` and `FabricError` appear in
+  the public API, so the tag is part of it: a MINOR bump. Depends on
+  `br-notifier-contract` 0.5.0. No source change.
+
 ## 0.3.0 - 2026-09-08
 
 ### Changed
