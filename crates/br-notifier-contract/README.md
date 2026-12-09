@@ -37,7 +37,7 @@ full intake semantics.
 
 ```toml
 [dependencies]
-br-notifier-contract = { git = "https://github.com/BotResources/svc-notifier", package = "br-notifier-contract", tag = "br-notifier-contract/v0.2.0", version = "0.2.0" }
+br-notifier-contract = { git = "https://github.com/BotResources/svc-notifier", package = "br-notifier-contract", tag = "br-notifier-contract/v0.5.0", version = "0.5.0" }
 ```
 
 License: Apache-2.0.
