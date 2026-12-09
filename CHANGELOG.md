@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## 1.0.8 - 2026-12-09
+
+Lockstep: image `ghcr.io/botresources/br-svc-notifier:1.0.8` and chart
+`oci://ghcr.io/botresources/charts/br-svc-notifier:1.0.8`
+(`appVersion: "1.0.8"`). Dependency-only patch, no wire or behaviour change.
+
+### Changed
+
+- The br-rust-common pins move from the unified tag `v1.3.0` to the per-crate
+  tags `{crate}/v{version}`: br-core-auth 0.1.0, br-core-events 0.1.0,
+  br-core-integration 0.1.0, br-util-axum-auth 0.1.0, br-util-axum-readiness
+  0.1.0, br-util-graphql 0.1.0, br-util-nats-fabric 0.1.0,
+  br-util-observability 0.1.0, br-util-postgres 0.1.1. `br-test-harness` moves
+  from `v1.2.0` to `br-test-harness/v0.2.0`. All pins move together, so Cargo
+  resolves one copy of each shared type.
+- `br-notifier-contract` 0.5.0 and `br-notifier-publisher` 0.4.0 follow.
+
 ## 1.0.7 - 2026-09-28
 
 Security release. Lockstep: image `ghcr.io/botresources/br-svc-notifier:1.0.7`

@@ -8,6 +8,17 @@ It is versioned independently of the `svc-notifier` service crate.
 
 ## [Unreleased]
 
+## 0.5.0 - 2026-12-09
+
+### Changed
+
+- **Bump `br-core-integration` `v1.3.0` -> `br-core-integration/v0.1.0`**
+  (per-crate tag, `version = "0.1.0"`). `deliver_coords()` returns
+  `br_core_integration::CommandCoords`, so the tag that type resolves to is
+  part of this crate's public API: a MINOR bump. Consumers must pin the same
+  per-crate tag string, or Cargo builds two copies of `CommandCoords`. No wire
+  or source change.
+
 ## 0.4.0 - 2026-09-08
 
 ### Changed
