@@ -24,6 +24,15 @@ Lockstep: image `ghcr.io/botresources/br-svc-notifier:1.0.8` and chart
   resolves one copy of each shared type.
 - `br-notifier-contract` 0.5.0 and `br-notifier-publisher` 0.4.0 follow.
 
+### Security
+
+- serde_json 1.0.149 -> **1.0.157** (RUSTSEC-2026-0649, -0650, -0659) and url
+  2.5.8 -> **2.5.9** (RUSTSEC-2026-0592). Lockfile only.
+- RUSTSEC-2026-0620 (curve25519-dalek 4.1.3, AVX-512 backend) is ignored in
+  `deny.toml` and the cargo-audit job: that backend needs a nightly compiler
+  on 4.x and the build is stable, so it is never compiled. The fix 5.1.0 is
+  out of reach of `ed25519-dalek` 2 (path: async-nats, nkeys).
+
 ## 1.0.7 - 2026-09-28
 
 Security release. Lockstep: image `ghcr.io/botresources/br-svc-notifier:1.0.7`
