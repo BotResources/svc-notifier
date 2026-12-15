@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use br_core_auth::{Passport, PassportBuilder, PassportHeader};
-use br_core_integration::{Actor, EventMetadata, UserId};
+use br_core_integration::{Actor, Aggregate, Bc, CommandCoords, EventMetadata, UserId, Verb};
 use br_notifier_contract::DeliverNotification;
 use br_notifier_publisher::NotifierPublisher;
 use br_test_harness::{
     BootOutcome, FabricTestNats, GraphqlClient, SpawnedProcess, SseSubscription,
 };
-use br_util_nats_fabric::IntegrationCommand;
+use br_util_nats_fabric::{IntegrationCommand, command_subject};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -315,6 +315,49 @@ impl TestStack {
             .publish_command(&br_notifier_contract::deliver_coords(), &envelope)
             .await
             .expect("publish the deliver envelope over the fabric");
+    }
+
+    // The withdraw command, on the wire the approved intent declares and built
+    // from that text alone: the contract crate carries no withdraw type yet, and
+    // the oracle must not wait for the implementation to hand it one. The
+    // payload is the declared JSON, the envelope the standard IntegrationCommand,
+    // the subject the typed coordinates below — still the Fabric, never a
+    // hand-built subject.
+    pub async fn publish_withdraw(&self, source_event_id: Uuid) {
+        self.publish_withdraw_envelope(Uuid::now_v7(), source_event_id, Trace::fresh())
+            .await;
+    }
+
+    // Same frame under a caller-chosen command_id and producer trace, so a
+    // scenario can replay the very same withdrawal, or have it sent by a producer
+    // other than the one that delivered.
+    pub async fn publish_withdraw_envelope(
+        &self,
+        command_id: Uuid,
+        source_event_id: Uuid,
+        trace: Trace,
+    ) {
+        let envelope = IntegrationCommand::new(
+            command_id,
+            WITHDRAW_COMMAND_TYPE,
+            WITHDRAW_VERSION,
+            Utc::now(),
+            trace.metadata(),
+            json!({ "source_event_id": source_event_id }),
+        );
+        self.nats
+            .fabric()
+            .publish_command(&withdraw_coords(), &envelope)
+            .await
+            .expect("publish the withdraw envelope over the fabric");
+    }
+
+    // Bytes no producer library would emit, on the withdraw coordinates — the
+    // frame an intake cannot decode at all.
+    pub async fn publish_withdraw_raw(&self, bytes: &[u8]) {
+        self.nats
+            .publish_command_raw(&withdraw_coords(), bytes)
+            .await;
     }
 
     pub async fn publish_dead_subject(&self, subject: &str, bytes: &[u8]) {
@@ -1031,6 +1074,29 @@ pub fn make_service_passport(service_account_id: Uuid) -> Passport {
     PassportBuilder::new()
         .user_id(service_account_id)
         .build_service()
+}
+
+// The withdraw offer as the approved intent words it (Notifier 1.1, new offer
+// owned by notifier): subject `integration.cmd.notifier.notification.withdraw.v1`
+// on INTEGRATION_CMD, command_type "notification.withdraw", schema version 1,
+// payload `{ "source_event_id": UUID }`. Spelled out here rather than imported:
+// the oracle pins the declared wire, not whatever the implementation exports.
+pub const WITHDRAW_SUBJECT: &str = "integration.cmd.notifier.notification.withdraw.v1";
+pub const WITHDRAW_COMMAND_TYPE: &str = "notification.withdraw";
+pub const WITHDRAW_VERSION: u8 = 1;
+
+pub fn withdraw_coords() -> CommandCoords {
+    let coords = CommandCoords {
+        receiver: Bc::new("notifier").expect("notifier is a valid coordinate segment"),
+        aggregate: Aggregate::new("notification")
+            .expect("notification is a valid coordinate segment"),
+        verb: Verb::new("withdraw").expect("withdraw is a valid coordinate segment"),
+        version: WITHDRAW_VERSION,
+    };
+    // the typed coordinates must render to the declared subject, or every
+    // withdrawal below would be published somewhere the offer never named
+    assert_eq!(command_subject(&coords), WITHDRAW_SUBJECT);
+    coords
 }
 
 pub fn deliver(recipients: &[Uuid], template: &str, payload: Value) -> DeliverNotification {
