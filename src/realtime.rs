@@ -21,6 +21,9 @@ pub enum ClientEvent {
     Deleted {
         ids: Vec<Uuid>,
     },
+    // Not a fact: signals may have been lost while this session was open, so
+    // its fold can no longer be trusted. The stream ends on it.
+    SignalsLost,
 }
 
 #[derive(Clone, Default)]
@@ -48,6 +51,20 @@ impl Subscribers {
         false
     }
 
+    // Ends every session open right now: each receives `SignalsLost` after
+    // whatever it had buffered, and the registry forgets its channel, so a
+    // session opened from here on starts on a fresh one and is not ended.
+    fn end_all_sessions(&self) -> usize {
+        let ended: Vec<broadcast::Sender<ClientEvent>> = {
+            let mut map = self.inner.lock().expect("subscribers mutex poisoned");
+            map.drain().map(|(_, sender)| sender).collect()
+        };
+        ended
+            .iter()
+            .map(|sender| sender.send(ClientEvent::SignalsLost).unwrap_or(0))
+            .sum()
+    }
+
     fn deliver(&self, recipient_id: Uuid, event: ClientEvent) {
         let sender = {
             let map = self.inner.lock().expect("subscribers mutex poisoned");
@@ -59,20 +76,52 @@ impl Subscribers {
     }
 }
 
+const RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+
+// NOTIFY has no replay: a signal committed while no LISTEN is active is gone.
+// The clients' reconnect protocol (subscribe, then snapshot) repairs any gap
+// as long as the session that missed a signal is ended, so every time LISTEN
+// becomes active — the first connect, a reconnect after an error, and the
+// eager reconnect `try_recv` performs before returning `Ok(None)` — every
+// session registered before that moment is ended with `SignalsLost`. That
+// covers a session opened while the listener was down (its snapshot may
+// predate a lost signal) and one opened at boot before the first LISTEN. A
+// session opened after the moment receives every later signal, and its
+// snapshot, read after it subscribed, holds everything committed before.
+// `recv()` would hide the reconnect, which is why the loop uses `try_recv()`.
 pub async fn run_listener(pool: PgPool, subscribers: Subscribers) {
     loop {
-        if let Err(error) = listen_loop(&pool, &subscribers).await {
-            tracing::error!(%error, "notification listener dropped, reconnecting");
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        }
+        let error = match listen(&pool).await {
+            Ok(mut listener) => {
+                end_sessions_opened_without_listen(&subscribers, "listener connected");
+                relay(&pool, &subscribers, &mut listener).await
+            }
+            Err(error) => error,
+        };
+        tracing::error!(%error, "notification listener dropped, reconnecting");
+        tokio::time::sleep(RECONNECT_DELAY).await;
     }
 }
 
-async fn listen_loop(pool: &PgPool, subscribers: &Subscribers) -> Result<(), sqlx::Error> {
+async fn listen(pool: &PgPool) -> Result<PgListener, sqlx::Error> {
     let mut listener = PgListener::connect_with(pool).await?;
     listener.listen(NOTIFY_CHANNEL).await?;
+    Ok(listener)
+}
+
+async fn relay(pool: &PgPool, subscribers: &Subscribers, listener: &mut PgListener) -> sqlx::Error {
     loop {
-        let message = listener.recv().await?;
+        let message = match listener.try_recv().await {
+            Ok(Some(message)) => message,
+            Ok(None) => {
+                end_sessions_opened_without_listen(
+                    subscribers,
+                    "listener connection lost and re-established",
+                );
+                continue;
+            }
+            Err(error) => return error,
+        };
         let signal: NotificationSignal = match serde_json::from_str(message.payload()) {
             Ok(signal) => signal,
             Err(error) => {
@@ -81,6 +130,17 @@ async fn listen_loop(pool: &PgPool, subscribers: &Subscribers) -> Result<(), sql
             }
         };
         dispatch(pool, subscribers, signal).await;
+    }
+}
+
+fn end_sessions_opened_without_listen(subscribers: &Subscribers, cause: &'static str) {
+    let ended = subscribers.end_all_sessions();
+    if ended > 0 {
+        tracing::warn!(
+            ended,
+            cause,
+            "signals may have been lost while LISTEN was inactive, ending the open sessions on a lagged verdict so their clients re-read"
+        );
     }
 }
 
@@ -121,6 +181,56 @@ mod tests {
             .lock()
             .expect("subscribers mutex poisoned")
             .len()
+    }
+
+    #[test]
+    fn ending_all_sessions_tells_every_open_stream_after_what_it_had_buffered() {
+        let subscribers = Subscribers::default();
+        let watched = Uuid::now_v7();
+        let other = Uuid::now_v7();
+        let mut first = subscribers.subscribe(watched);
+        let mut second = subscribers.subscribe(watched);
+        let mut third = subscribers.subscribe(other);
+        subscribers.deliver(watched, ClientEvent::Deleted { ids: Vec::new() });
+
+        assert_eq!(subscribers.end_all_sessions(), 3);
+
+        for stream in [&mut first, &mut second] {
+            assert!(matches!(stream.try_recv(), Ok(ClientEvent::Deleted { .. })));
+            assert!(matches!(stream.try_recv(), Ok(ClientEvent::SignalsLost)));
+        }
+        assert!(matches!(third.try_recv(), Ok(ClientEvent::SignalsLost)));
+        assert!(
+            matches!(
+                first.try_recv(),
+                Err(broadcast::error::TryRecvError::Closed)
+            ),
+            "an ended session's channel is gone, nothing can reach it any more"
+        );
+        assert_eq!(registered(&subscribers), 0);
+    }
+
+    #[test]
+    fn a_session_opened_after_the_end_is_not_ended_and_keeps_receiving() {
+        let subscribers = Subscribers::default();
+        let recipient_id = Uuid::now_v7();
+        let _ended = subscribers.subscribe(recipient_id);
+        subscribers.end_all_sessions();
+
+        let mut fresh = subscribers.subscribe(recipient_id);
+        subscribers.deliver(recipient_id, ClientEvent::Deleted { ids: Vec::new() });
+
+        assert!(matches!(fresh.try_recv(), Ok(ClientEvent::Deleted { .. })));
+        assert!(matches!(
+            fresh.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn ending_sessions_with_nobody_connected_is_a_no_op() {
+        let subscribers = Subscribers::default();
+        assert_eq!(subscribers.end_all_sessions(), 0);
     }
 
     #[test]

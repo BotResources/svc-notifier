@@ -14,6 +14,24 @@ Lockstep: image `ghcr.io/botresources/br-svc-notifier:1.1.0` and chart
 (`appVersion: "1.1.0"`). Minor release: a producer can withdraw the
 notifications of a source event. `deliver.v1` does not change in any way.
 
+### Upgrade
+
+The withdrawal guarantee holds only when every replica runs 1.1 or later. A
+1.0.x replica handles a deliver command without the source-event lock and
+without reading `withdrawn_source_events`, so while one runs it can recreate a
+withdrawn notification, and nothing withdraws it again.
+
+- **From 1.0.x, use `Recreate`** (the chart default): every 1.0.x replica
+  stops before the first 1.1 replica starts. A `RollingUpdate` runs both
+  versions side by side.
+- **No producer may publish a withdraw before every replica runs 1.1.**
+  Upgrade the Notifier first, confirm the rollout, then release the producers
+  that withdraw.
+- **No rollback to 1.0.x.** 1.1 applies migrations `0005` and `0006`, and a
+  1.0.x binary refuses to boot on a database carrying migrations it does not
+  know (sqlx checks the applied set at startup). Fix forward with a 1.1.x
+  patch.
+
 ### Added
 
 - **Withdraw command** on `integration.cmd.notifier.notification.withdraw.v1`
@@ -34,9 +52,10 @@ notifications of a source event. `deliver.v1` does not change in any way.
   withdraws it; there is no expiry.
 - **Deliver and withdraw of one source event are serialized** by a
   transaction-scoped advisory lock keyed on the source event, taken first by
-  both paths, so neither order and no number of replicas can leave a
+  both paths, so neither order and no number of 1.1 replicas can leave a
   notification behind (`READ COMMITTED` alone cannot: a withdraw does not see
-  a concurrent deliver's uncommitted rows).
+  a concurrent deliver's uncommitted rows). A 1.0.x replica takes no such lock;
+  see "Upgrade".
 - **A second durable consumer, `svc-notifier-withdraw`**, on the withdraw
   coordinates. The deliver durable `svc-notifier` keeps its name, filter and
   acknowledgement floor, so the upgrade neither loses nor replays a deliver
@@ -44,15 +63,32 @@ notifications of a source event. `deliver.v1` does not change in any way.
   deliver outcome handling for the withdraw command: NAK without a budget on a
   transient storage failure (an outage delays a withdrawal, never loses it),
   dead letter then `term` for a payload the contract does not describe
-  (`payload_shape_rejected`), hold for an unreadable envelope, the same
-  metrics.
+  (`payload_shape_rejected`), hold for an unreadable envelope. Each durable
+  has its own receive-error budget and transient streak, reset only by a
+  frame of the same command, so a healthy deliver durable cannot hide a dead
+  or failing withdraw durable.
+- **A withdraw frame whose envelope is not `notification.withdraw` version 1**
+  is recorded in `dead_letters` with the new stable reason
+  `envelope_type_rejected`, then terminated, before anything is deleted. The
+  deliver command still does not read its envelope's `command_type` or
+  `version`, as in 1.0.
+- Per-command metrics, labelled `command_type`:
+  `notifier_intake_command_transient_failures_total`,
+  `notifier_intake_command_consecutive_transient_failures` (initialised to `0`)
+  and `notifier_intake_recv_errors_total`.
+- **A realtime listener gap ends the open sessions instead of leaving them
+  stale.** The listener reads with `try_recv()` instead of `recv()`, which
+  reconnected silently and lost the signals sent meanwhile. Every time `LISTEN`
+  becomes active (first connect, reconnect), every local session opened before
+  that moment ends on the existing `subscription_lagged` verdict, without
+  `lost_events`, and its client re-reads. The GraphQL schema is unchanged.
 - Migration `0005_withdrawn_source_events`: the table (forced RLS, one
   `svc_notifier_ingest` policy), `SELECT, INSERT` on it and `DELETE` on
   `notifications` for `svc_notifier_ingest`. Nothing else is granted.
 - Migration `0006_dead_letter_command_type`: `dead_letters.command_type`
   (`notification.deliver` / `notification.withdraw`), taken from the
-  coordinates the frame was consumed on. Existing rows, and rows written by a
-  1.0 replica during a rollout, default to `notification.deliver`.
+  coordinates the frame was consumed on. Existing rows default to
+  `notification.deliver`, the only command a 1.0 replica ever recorded.
 - Depends on `br-notifier-contract` 0.6.0 and `br-notifier-publisher` 0.5.0.
 
 ### Changed
@@ -64,10 +100,15 @@ notifications of a source event. `deliver.v1` does not change in any way.
   "dead-letter ledger unavailable", "storage write failing, commands held for
   redelivery") are unchanged.
 - The HELP text of `notifier_intake_dead_letters_total` and
-  `notifier_intake_transient_failures_total` names both commands. No metric
-  name or label changes.
+  `notifier_intake_transient_failures_total` names both commands. No existing
+  metric is renamed or gains a label: `notifier_intake_transient_failures_total`
+  counts both commands, and `notifier_intake_consecutive_transient_failures`
+  now reports the worse of the two commands' streaks instead of one streak
+  that either command's completed write reset.
 - Chart: `NOTES.txt` names the two current command subjects instead of the
-  pre-v1 deliver subject. Templates and values are otherwise unchanged.
+  pre-v1 deliver subject. The `values.yaml` comments on the rollout strategy
+  and on the ingest role's grants are corrected. Templates and values are
+  otherwise unchanged.
 
 ## 1.0.8 - 2026-12-09
 
