@@ -213,6 +213,16 @@ impl TestStack {
             ),
         }
 
+        // s45 takes LOGIN away from the app role for a moment, so the
+        // service's notification listener cannot reconnect while a withdrawal
+        // lands. Same self-healing rule as the ledger grant above: a panic
+        // between its revoke and its restore must not leave every later
+        // scenario unable to open an app connection.
+        sqlx::query("ALTER ROLE svc_notifier_app LOGIN")
+            .execute(&owner_pool)
+            .await
+            .ok();
+
         let nats = FabricTestNats::start().await;
 
         Self {
@@ -853,6 +863,20 @@ impl UnreadSseSession {
             }
             FrameRead::Ended => panic!("{what}: the stream ended instead of serving an event"),
             FrameRead::Quiet => panic!("{what}: no event within {window:?}"),
+        }
+    }
+
+    // Reads the next frame, whichever it is — an event or a verdict — failing
+    // loud on a close or silence. For a scenario where the service may answer
+    // either way, and the caller tells them apart by `errors`.
+    pub async fn expect_event_or_verdict(&mut self, what: &str, window: Duration) -> Value {
+        match self.read(window).await {
+            FrameRead::Payload(payload) => payload,
+            FrameRead::Ended => panic!("{what}: the stream ended without an event or a verdict"),
+            FrameRead::Quiet => panic!(
+                "{what}: neither an event nor a verdict within {window:?} — the session is \
+                 open and silent, so whatever it missed it will never learn"
+            ),
         }
     }
 

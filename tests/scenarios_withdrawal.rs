@@ -1254,3 +1254,139 @@ async fn s44_a_refused_withdrawal_is_traced_on_the_ledger_as_a_withdrawal() {
     assert_eq!(listed(&ctx, m).await, vec![delivered.id.to_string()]);
     assert_eq!(unread(&ctx, m).await, 1);
 }
+
+async fn listener_backends(ctx: &TestContext) -> Vec<i32> {
+    sqlx::query_as::<_, (i32,)>(
+        "SELECT pid FROM pg_stat_activity
+         WHERE usename = 'svc_notifier_app' AND query ILIKE 'LISTEN%'",
+    )
+    .fetch_all(&ctx.stack.owner_pool)
+    .await
+    .expect("read pg_stat_activity (assertion connection)")
+    .into_iter()
+    .map(|row| row.0)
+    .collect()
+}
+
+// Every backend the service holds under its app role — the listener and the
+// pooled connections it may reconnect through.
+async fn app_role_backends(ctx: &TestContext) -> Vec<i32> {
+    sqlx::query_as::<_, (i32,)>(
+        "SELECT pid FROM pg_stat_activity WHERE usename = 'svc_notifier_app'",
+    )
+    .fetch_all(&ctx.stack.owner_pool)
+    .await
+    .expect("read pg_stat_activity (assertion connection)")
+    .into_iter()
+    .map(|row| row.0)
+    .collect()
+}
+
+async fn set_app_role_login(ctx: &TestContext, login: bool) {
+    let statement = if login {
+        "ALTER ROLE svc_notifier_app LOGIN"
+    } else {
+        "ALTER ROLE svc_notifier_app NOLOGIN"
+    };
+    sqlx::query(statement)
+        .execute(&ctx.stack.owner_pool)
+        .await
+        .expect("change the app role's LOGIN attribute");
+}
+
+// Implied by "Withdrawals reach every open session in real time": the
+// connection the service listens for changes on can be lost, and a withdrawal
+// that lands while it is gone must not vanish from an open session. The
+// session is told of the deletion, or it is ended with the lag verdict s25
+// pins, after which the client re-reads and no longer sees the notification.
+#[tokio::test]
+#[serial_test::serial]
+async fn s45_a_withdrawal_while_the_listener_is_away_is_told_or_the_session_is_cut_off() {
+    let ctx = TestContext::setup().await;
+    let m = Uuid::now_v7();
+    let passport = make_passport(m);
+
+    // given: an open session, proven live by M's own delivery
+    let mut session = ctx.instance.open_unread_events(&passport).await;
+    let command = deliver(&[m], "withdrawn_while_unheard", json!({}));
+    ctx.stack.publish_deliver(&command).await;
+    let added = session.expect_event("the delivery", RECOVERY_TIMEOUT).await;
+    let delivered = notification_of(&ctx, command.source_event_id, m).await;
+    assert_eq!(
+        added["data"]["notifierNotificationEvents"]["notification"]["id"],
+        json!(delivered.id)
+    );
+
+    // given: the service is listening for changes
+    assert!(
+        ctx.stack
+            .wait_until(RECOVERY_TIMEOUT, || async {
+                listener_backends(&ctx).await.len() == 1
+            })
+            .await,
+        "exactly one listening backend, got {:?}",
+        listener_backends(&ctx).await
+    );
+
+    // when: the listening connection is cut, and kept from coming back until
+    // the withdrawal is applied. The listener reconnects through the app
+    // role's pool, whose idle connections would hand it a new session at once,
+    // so every app-role backend is ended and the role may not log in
+    // meanwhile. Without that, the gap is too short to be anything but luck.
+    set_app_role_login(&ctx, false).await;
+    sqlx::query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+         WHERE usename = 'svc_notifier_app'",
+    )
+    .execute(&ctx.stack.owner_pool)
+    .await
+    .expect("terminate the app role's backends");
+    // pg_terminate_backend only signals: until a backend has exited it may
+    // still be handed the withdrawal's NOTIFY and pass it on
+    assert!(
+        ctx.stack
+            .wait_until(RECOVERY_TIMEOUT, || async {
+                app_role_backends(&ctx).await.is_empty()
+            })
+            .await,
+        "every app-role backend is gone, and none has replaced it: {:?}",
+        app_role_backends(&ctx).await
+    );
+    ctx.stack.publish_withdraw(command.source_event_id).await;
+    let applied = ctx
+        .stack
+        .wait_until(RECOVERY_TIMEOUT, || async {
+            rows_of(&ctx, command.source_event_id).await.is_empty()
+        })
+        .await;
+    set_app_role_login(&ctx, true).await;
+    assert!(applied, "the withdrawal is applied in storage meanwhile");
+
+    // then: the open session is told of the deletion, or cut off with the lag
+    // verdict — never left open and silent
+    let frame = session
+        .expect_event_or_verdict("the session after the listener came back", RECOVERY_TIMEOUT)
+        .await;
+    if frame["errors"].is_null() {
+        let event = notifier_event(&frame["data"]);
+        assert_eq!(event["__typename"], "NotificationsDeleted", "{frame}");
+        assert_eq!(event["ids"], json!([delivered.id]), "{frame}");
+    } else {
+        assert_eq!(
+            verdict::expect_code_shaped(&frame, "a session that missed a fact"),
+            "INVALID_STATE",
+            "{frame}"
+        );
+        assert_eq!(
+            frame["errors"][0]["extensions"]["reason"], "subscription_lagged",
+            "{frame}"
+        );
+        session
+            .expect_end("the session cut off after the listener's loss", SSE_TIMEOUT)
+            .await;
+    }
+
+    // then: a re-read no longer shows the notification
+    assert_eq!(listed(&ctx, m).await, Vec::<String>::new());
+    assert_eq!(unread(&ctx, m).await, 0);
+}
