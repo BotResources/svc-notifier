@@ -764,7 +764,14 @@ harness-only and is never handed to the service.
   (`notification::tests`), the advisory-lock key (`withdrawal::tests`), and the
   withdraw payload validation and ledger `command_type` (`intake::tests`). The
   concurrency protocol itself needs real PostgreSQL and two concurrent
-  transactions; no unit test covers it.
+  transactions; no unit test covers it, `s41` does.
+- **Withdrawal, end to end** (`tests/scenarios_withdrawal.rs`). `s33` to `s36` are
+  the four registry scenarios of 1.1. Around them: `s37` a delivery and its
+  withdrawal back to back, `s38` an undecodable frame, `s39` recipients not
+  concerned, `s40` a delivered source event stays withdrawn, `s41` the two forced
+  to overlap across two replicas, `s42` many recipients, `s43` a withdrawal
+  published before the first start, `s44` and `s46` what is refused and its ledger
+  row, `s45` a withdrawal while the listener is away.
 - The suite runs against real Postgres and real NATS JetStream — no infra
   mocks. The outage scenarios additionally need the `docker` CLI (they pause
   the Postgres container). Bring the harness up first:
