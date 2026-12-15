@@ -201,15 +201,39 @@ async fn listed(ctx: &TestContext, recipient: Uuid) -> Vec<String> {
     listed_ids(&ctx.instance, &make_passport(recipient)).await
 }
 
-async fn wait_for_rows(ctx: &TestContext, expected: usize, what: &str) {
+// "Accepted", as the intent uses the word: not refused — no dead letter — and
+// not held either: the intake counted no transient failure, read off /metrics
+// the way s07c reads it.
+async fn expect_accepted(ctx: &TestContext, what: &str) {
+    assert!(
+        ctx.stack.dead_letters().await.is_empty(),
+        "{what}: accepted, not refused: {:?}",
+        ctx.stack.dead_letters().await
+    );
+    expect_nothing_held(ctx, what).await;
+}
+
+async fn expect_nothing_held(ctx: &TestContext, what: &str) {
+    assert_eq!(
+        ctx.instance
+            .metric_or_zero(TRANSIENT_FAILURES_TOTAL_METRIC, &[])
+            .await,
+        0.0,
+        "{what}: nothing was held for redelivery"
+    );
+}
+
+// Waits on one recipient's own rows, never on the table as a whole: a global
+// count also counts rows the scenario is not waiting for.
+async fn wait_for_own_rows(ctx: &TestContext, recipient: Uuid, expected: usize, what: &str) {
     assert!(
         ctx.stack
             .wait_until(RECOVERY_TIMEOUT, || async {
-                ctx.stack.count_rows().await == expected
+                ctx.stack.rows_for(recipient).await.len() == expected
             })
             .await,
-        "{what}: expected {expected} notification rows, got {}",
-        ctx.stack.count_rows().await
+        "{what}: expected {expected} notification rows for {recipient}, got {}",
+        ctx.stack.rows_for(recipient).await.len()
     );
 }
 
@@ -240,7 +264,8 @@ async fn s33_a_withdrawal_removes_the_notification_everywhere() {
     ctx.stack
         .publish_deliver_envelope(Uuid::now_v7(), &other, producer)
         .await;
-    wait_for_rows(&ctx, 3, "the two deliveries").await;
+    wait_for_own_rows(&ctx, m, 2, "M's two deliveries").await;
+    wait_for_own_rows(&ctx, n, 1, "N's one delivery").await;
     let m_first = notification_of(&ctx, first.source_event_id, m).await;
     let n_first = notification_of(&ctx, first.source_event_id, n).await;
     let m_other = notification_of(&ctx, other.source_event_id, m).await;
@@ -372,12 +397,8 @@ async fn s34_a_withdrawal_that_arrives_first_wins() {
     )
     .await;
 
-    // then: it is accepted, not refused — nothing lands on the ledger
-    assert!(
-        ctx.stack.dead_letters().await.is_empty(),
-        "a withdrawal of an unknown source event is accepted: {:?}",
-        ctx.stack.dead_letters().await
-    );
+    // then: it is accepted — neither refused nor held
+    expect_accepted(&ctx, "a withdrawal of an unknown source event").await;
 
     // when: the request to deliver it arrives
     ctx.stack.publish_deliver(&late).await;
@@ -389,6 +410,7 @@ async fn s34_a_withdrawal_that_arrives_first_wins() {
         "a delivery arriving after its withdrawal announces nothing",
     )
     .await;
+    expect_nothing_held(&ctx, "a delivery arriving after its withdrawal").await;
 
     // then: no recipient gets a notification — not in storage, not listed, not
     // counted
@@ -446,12 +468,27 @@ async fn s35_withdrawing_twice_changes_nothing() {
     )
     .await;
 
-    // then: it is accepted, not refused — nothing lands on the ledger
-    assert!(
-        ctx.stack.dead_letters().await.is_empty(),
-        "the second withdrawal is accepted: {:?}",
-        ctx.stack.dead_letters().await
-    );
+    // then: it is accepted — neither refused nor held
+    expect_accepted(&ctx, "the same withdrawal sent again").await;
+
+    // when: the source event is withdrawn once more, by another producer's
+    // command of its own — a fresh command id, the same source event
+    ctx.stack
+        .publish_withdraw_envelope(Uuid::now_v7(), command.source_event_id, Trace::fresh())
+        .await;
+
+    // then: the same holds — nothing announced, accepted
+    expect_silence_up_to_a_fence(
+        &ctx,
+        &mut [(m, &mut session)],
+        "another producer's withdrawal of the same source event announces nothing",
+    )
+    .await;
+    expect_accepted(
+        &ctx,
+        "another producer's withdrawal of the same source event",
+    )
+    .await;
 
     // when: the original delivery is replayed — the very same frame
     ctx.stack
@@ -472,11 +509,83 @@ async fn s35_withdrawing_twice_changes_nothing() {
     );
     assert_eq!(listed(&ctx, m).await, Vec::<String>::new());
     assert_eq!(unread(&ctx, m).await, 0);
+    expect_nothing_held(&ctx, "the replayed delivery").await;
 }
 
-// How long storage stays down once the withdrawal is on the wire — the window
-// s07a gives a delivery, reused as it is.
-const OUTAGE_WINDOW: Duration = Duration::from_secs(3);
+// Implied by "A withdrawn source event stays withdrawn: a request to deliver
+// it, late or replayed, creates nothing" — for a source event that was
+// delivered first, and for a late request naming a recipient the first one
+// did not.
+#[tokio::test]
+#[serial_test::serial]
+async fn s40_a_withdrawn_source_event_stays_withdrawn() {
+    let ctx = TestContext::setup().await;
+    let (m, p) = (Uuid::now_v7(), Uuid::now_v7());
+    // M's session is proven live by the delivery below, P's by the fence
+    let mut m_session = ctx.instance.subscribe(&make_passport(m)).await;
+    let mut p_session = ctx.instance.subscribe(&make_passport(p)).await;
+
+    // given: D is delivered to M, heard, then withdrawn once, heard
+    let delivery = deliver(&[m], "stays_withdrawn", json!({}));
+    let (delivery_id, producer) = (Uuid::now_v7(), Trace::fresh());
+    ctx.stack
+        .publish_deliver_envelope(delivery_id, &delivery, producer)
+        .await;
+    expect_added(&mut m_session, "the delivery").await;
+    let delivered = notification_of(&ctx, delivery.source_event_id, m).await;
+    ctx.stack.publish_withdraw(delivery.source_event_id).await;
+    expect_withdrawn(
+        &mut m_session,
+        delivered.id,
+        "the withdrawal",
+        RECOVERY_TIMEOUT,
+    )
+    .await;
+
+    // when: D is replayed — the very same frame
+    ctx.stack
+        .publish_deliver_envelope(delivery_id, &delivery, producer)
+        .await;
+
+    // when: a late request delivers the same source event under a fresh
+    // command id, naming M and a recipient P the first one did not
+    let late = DeliverNotification {
+        recipient_ids: vec![m, p],
+        ..delivery.clone()
+    };
+    ctx.stack
+        .publish_deliver_envelope(Uuid::now_v7(), &late, Trace::fresh())
+        .await;
+
+    // when: D is replayed once more
+    ctx.stack
+        .publish_deliver_envelope(delivery_id, &delivery, producer)
+        .await;
+
+    // then: none of them announces anything to M or to P
+    expect_silence_up_to_a_fence(
+        &ctx,
+        &mut [(m, &mut m_session), (p, &mut p_session)],
+        "a withdrawn source event delivered again, late or replayed",
+    )
+    .await;
+
+    // then: none of them creates anything — no row, no list entry, no count
+    assert!(
+        rows_of(&ctx, delivery.source_event_id).await.is_empty(),
+        "a withdrawn source event stays withdrawn, for a new recipient too"
+    );
+    for recipient in [m, p] {
+        assert_eq!(listed(&ctx, recipient).await, Vec::<String>::new());
+        assert_eq!(unread(&ctx, recipient).await, 0);
+    }
+    expect_nothing_held(&ctx, "the late and replayed deliveries").await;
+}
+
+// How long a paused storage may take to show a held attempt on /metrics: one
+// pool-acquire timeout plus a NAK delay, with room to spare. It bounds a hang;
+// it is not the thing under test.
+const HELD_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(90);
 
 // Registry test 4 — "A storage outage delays a withdrawal, never loses it".
 // Gesture: Storage goes down, a producer withdraws a delivered source event,
@@ -497,11 +606,27 @@ async fn s36_a_storage_outage_delays_a_withdrawal_never_loses_it() {
     assert_eq!(listed(&ctx, m).await, vec![delivered.id.to_string()]);
     assert_eq!(unread(&ctx, m).await, 1);
 
+    // given: nothing has been held so far, so the count read below is the
+    // withdrawal's own
+    expect_nothing_held(&ctx, "before the outage").await;
+
     // when: storage goes down, and a producer withdraws the source event while
-    // it is down
+    // it is down — and storage stays down until the intake has actually tried
+    // and been held, never for a fixed time that may end before the attempt
     let paused = PausedPostgres::pause();
     ctx.stack.publish_withdraw(command.source_event_id).await;
-    tokio::time::sleep(OUTAGE_WINDOW).await;
+    let held = br_test_harness::wait_until(HELD_ATTEMPT_TIMEOUT, || async {
+        ctx.instance
+            .metric_or_zero(TRANSIENT_FAILURES_TOTAL_METRIC, &[])
+            .await
+            >= 1.0
+    })
+    .await;
+    assert!(
+        held,
+        "the withdrawal must be attempted and held while storage is down; logs:\n{}",
+        ctx.instance.logs()
+    );
 
     // when: storage comes back — and nobody sends the withdrawal again
     drop(paused);
@@ -537,23 +662,48 @@ async fn s36_a_storage_outage_delays_a_withdrawal_never_loses_it() {
         "an outage delays a withdrawal, it never abandons it: {:?}",
         ctx.stack.dead_letters().await
     );
+
+    // then: the hold is over, and the gauge says so
+    assert!(
+        ctx.stack
+            .wait_until(RECOVERY_TIMEOUT, || async {
+                ctx.instance
+                    .metric_or_zero(CONSECUTIVE_TRANSIENT_FAILURES_METRIC, &[])
+                    .await
+                    == 0.0
+            })
+            .await,
+        "the consecutive-failures gauge must fall back to zero once the withdrawal lands, \
+         still at {}",
+        ctx.instance
+            .metric_or_zero(CONSECUTIVE_TRANSIENT_FAILURES_METRIC, &[])
+            .await
+    );
 }
 
 // Enough source events for both orders to be handled many times over, whatever
 // the intake does with two subjects at once.
 const RACED_SOURCE_EVENTS: usize = 50;
 
-// Folds what a session was told into the inbox a client would hold, failing on
-// anything a client could not fold: a notification announced twice, or a
-// deletion of one it was never told about.
+// Folds what a session was told into the inbox a client would hold. A deletion
+// of an id the session does not hold is ignored, as a client ignores it: the
+// fan-out re-reads an added row before announcing it and stays silent when the
+// row is already gone, so a session may hear the deletion alone. What a client
+// could not fold fails: an id announced twice, or announced after its deletion.
 fn fold_to_inbox(heard: &[Value], what: &str) -> Vec<Value> {
     let mut inbox: Vec<Value> = Vec::new();
     let mut ever_added: HashSet<Value> = HashSet::new();
+    let mut ever_deleted: HashSet<Value> = HashSet::new();
     for raw in heard {
         let event = notifier_event(raw);
         match event["__typename"].as_str() {
             Some("NotificationAdded") => {
                 let id = event["notification"]["id"].clone();
+                assert!(
+                    !ever_deleted.contains(&id),
+                    "{what}: {id} was announced after its deletion — a client folding the \
+                     stream would hold a withdrawn notification forever"
+                );
                 assert!(
                     ever_added.insert(id.clone()),
                     "{what}: {id} was announced twice"
@@ -565,11 +715,7 @@ fn fold_to_inbox(heard: &[Value], what: &str) -> Vec<Value> {
                     .as_array()
                     .unwrap_or_else(|| panic!("{what}: a deletion carries ids: {raw}"))
                 {
-                    assert!(
-                        inbox.contains(id),
-                        "{what}: the session was told of the deletion of {id}, which it was \
-                         never told about — a withdrawal of nothing announces nothing"
-                    );
+                    ever_deleted.insert(id.clone());
                     inbox.retain(|held| held != id);
                 }
             }
@@ -577,6 +723,53 @@ fn fold_to_inbox(heard: &[Value], what: &str) -> Vec<Value> {
         }
     }
     inbox
+}
+
+// Publishes, for each of `rounds` source events, the delivery to M and N and
+// its withdrawal back to back — half delivery first, half withdrawal first —
+// without waiting for either to be handled.
+async fn race(ctx: &TestContext, m: Uuid, n: Uuid, rounds: usize) -> Vec<Uuid> {
+    let mut raced = Vec::with_capacity(rounds);
+    for round in 0..rounds {
+        let command = deliver(&[m, n], "raced", json!({"round": round}));
+        if round % 2 == 0 {
+            ctx.stack.publish_deliver(&command).await;
+            ctx.stack.publish_withdraw(command.source_event_id).await;
+        } else {
+            ctx.stack.publish_withdraw(command.source_event_id).await;
+            ctx.stack.publish_deliver(&command).await;
+        }
+        raced.push(command.source_event_id);
+    }
+    raced
+}
+
+// The race's verdict, once every raced command has been handled: what each
+// session was told folds to an empty inbox, and nothing is left in storage or
+// for either recipient.
+async fn expect_the_race_left_nothing(
+    ctx: &TestContext,
+    recipients: [Uuid; 2],
+    heard: &[Vec<Value>],
+    raced: &[Uuid],
+) {
+    for (recipient, heard) in recipients.into_iter().zip(heard) {
+        let left = fold_to_inbox(heard, &format!("{recipient}'s session"));
+        assert!(
+            left.is_empty(),
+            "{recipient}'s session still holds {left:?} after the race (told {heard:?})"
+        );
+    }
+    for source_event_id in raced {
+        assert!(
+            rows_of(ctx, *source_event_id).await.is_empty(),
+            "a raced source event left a notification behind: {source_event_id}"
+        );
+    }
+    for recipient in recipients {
+        assert_eq!(listed(ctx, recipient).await, Vec::<String>::new());
+        assert_eq!(unread(ctx, recipient).await, 0);
+    }
 }
 
 // Implied by "A withdrawal that arrives first wins" and "A withdrawn source
@@ -590,13 +783,116 @@ async fn s37_deliver_and_withdraw_back_to_back_leave_nothing_whichever_is_handle
     let mut m_session = ctx.instance.subscribe(&make_passport(m)).await;
     let mut n_session = ctx.instance.subscribe(&make_passport(n)).await;
 
-    // when: for many source events, the delivery and its withdrawal are
-    // published back to back — half delivery first, half withdrawal first —
-    // without waiting for either to be handled
-    let mut raced = Vec::with_capacity(RACED_SOURCE_EVENTS);
-    for round in 0..RACED_SOURCE_EVENTS {
-        let command = deliver(&[m, n], "raced", json!({"round": round}));
-        if round % 2 == 0 {
+    // when: deliveries and their withdrawals race, back to back
+    let raced = race(&ctx, m, n, RACED_SOURCE_EVENTS).await;
+
+    // then: once every one of those commands has been handled, nothing is left
+    // anywhere
+    let heard = fence(&ctx, &mut [(m, &mut m_session), (n, &mut n_session)]).await;
+    expect_the_race_left_nothing(&ctx, [m, n], &heard, &raced).await;
+}
+
+// How long one attempt waits for both intakes to block on the locked table.
+// Well under the ingest pool's 3 s statement_timeout (`src/main.rs`): a
+// statement that times out is held and retried, which would end the overlap on
+// its own and prove nothing.
+const OVERLAP_WINDOW: Duration = Duration::from_millis(1500);
+
+// How many forced overlaps the scenario wants, and how many attempts it may
+// spend: an attempt only overlaps when the delivery and the withdrawal land on
+// different replicas, which the broker decides. It hands each durable's
+// messages to the replicas' pull requests in turn, and the two durables turn in
+// step when every attempt feeds each one message — so the pair keeps landing on
+// one replica. An attempt that did not overlap is therefore followed by one
+// extra delivery, to a bystander, outside the lock: it moves the deliver
+// durable one turn ahead of the withdraw durable.
+const FORCED_OVERLAPS: usize = 3;
+const MAX_OVERLAP_ATTEMPTS: usize = 40;
+
+// How long the ingest role must stay idle between attempts. When both commands
+// of an attempt landed on one replica, the second starts the instant the first
+// commits; three consecutive idle polls make sure that leftover is done before
+// the next attempt locks the table and counts who is waiting.
+const IDLE_POLLS_BETWEEN_ATTEMPTS: usize = 3;
+
+async fn ingest_backends(ctx: &TestContext, condition: &str) -> i64 {
+    let row: (i64,) = sqlx::query_as(&format!(
+        "SELECT count(*) FROM pg_stat_activity
+         WHERE usename = 'svc_notifier_ingest' AND {condition}"
+    ))
+    .fetch_one(&ctx.stack.owner_pool)
+    .await
+    .expect("read pg_stat_activity (assertion connection)");
+    row.0
+}
+
+async fn ingest_backends_waiting_on_a_lock(ctx: &TestContext) -> i64 {
+    ingest_backends(ctx, "wait_event_type = 'Lock'").await
+}
+
+async fn ingest_backends_busy(ctx: &TestContext) -> i64 {
+    ingest_backends(ctx, "state <> 'idle'").await
+}
+
+async fn wait_for_idle_ingest(ctx: &TestContext) {
+    let deadline = tokio::time::Instant::now() + RECOVERY_TIMEOUT;
+    let mut idle_polls = 0;
+    while idle_polls < IDLE_POLLS_BETWEEN_ATTEMPTS {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the ingest role never went idle between attempts"
+        );
+        if ingest_backends_busy(ctx).await == 0 {
+            idle_polls += 1;
+        } else {
+            idle_polls = 0;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+// The race across two replicas, forced rather than hoped for. One replica
+// handles its commands one at a time, so s37 never puts a delivery and its
+// withdrawal in flight together. Here a second replica shares each durable,
+// and the notifications table is locked against writes while the pair is
+// published: each replica's intake runs into the lock mid-transaction, and the
+// pair is released together only once both are seen waiting — the interleaving
+// the source-event lock exists for, made certain.
+#[tokio::test]
+#[serial_test::serial]
+async fn s41_a_delivery_and_its_withdrawal_forced_to_overlap_across_two_replicas_leave_nothing() {
+    let ctx = TestContext::setup().await;
+    // given: a second replica consuming the same durables, as s16 spawns one
+    let second_replica = ctx.stack.spawn_instance(true).await;
+    let (m, n) = (Uuid::now_v7(), Uuid::now_v7());
+    let bystander = Uuid::now_v7();
+    let mut m_session = ctx.instance.subscribe(&make_passport(m)).await;
+    let mut n_session = ctx.instance.subscribe(&make_passport(n)).await;
+
+    let mut raced = Vec::new();
+    let mut forced = 0;
+    let mut shifts = 0;
+    for attempt in 0..MAX_OVERLAP_ATTEMPTS {
+        if forced == FORCED_OVERLAPS {
+            break;
+        }
+        let command = deliver(&[m, n], "raced", json!({"attempt": attempt}));
+
+        // given: the notifications table locked against every write, through
+        // the owner connection — reads, and so the sessions, carry on
+        let mut lock = ctx
+            .stack
+            .owner_pool
+            .begin()
+            .await
+            .expect("open the locking transaction");
+        sqlx::query("LOCK TABLE notifications IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .expect("lock the notifications table");
+
+        // when: the delivery and its withdrawal are published back to back
+        if attempt % 2 == 0 {
             ctx.stack.publish_deliver(&command).await;
             ctx.stack.publish_withdraw(command.source_event_id).await;
         } else {
@@ -604,35 +900,47 @@ async fn s37_deliver_and_withdraw_back_to_back_leave_nothing_whichever_is_handle
             ctx.stack.publish_deliver(&command).await;
         }
         raced.push(command.source_event_id);
-    }
 
-    // then: once every one of those commands has been handled, what each
-    // session was told folds to an empty inbox — a notification announced is a
-    // notification announced withdrawn
+        // when: both replicas are seen blocked mid-transaction, and the table
+        // is released under them at once
+        let overlapped = br_test_harness::wait_until(OVERLAP_WINDOW, || async {
+            ingest_backends_waiting_on_a_lock(&ctx).await >= 2
+        })
+        .await;
+        lock.commit()
+            .await
+            .expect("release the notifications table");
+        wait_for_idle_ingest(&ctx).await;
+        if overlapped {
+            forced += 1;
+        } else {
+            shifts += 1;
+            ctx.stack
+                .publish_deliver(&deliver(&[bystander], "shift", json!({})))
+                .await;
+            wait_for_own_rows(&ctx, bystander, shifts, "the shifting delivery").await;
+        }
+    }
+    assert_eq!(
+        forced, FORCED_OVERLAPS,
+        "a delivery and its withdrawal were never seen in flight together on two replicas \
+         often enough: the race this scenario is about did not happen"
+    );
+
+    // when: the second replica is stopped before the fence — the fence reads
+    // the order of one consumer, and two would void it. Every attempt ended
+    // with the ingest role idle, so it holds nothing unhandled.
+    second_replica.stop().await;
+
+    // then: nothing is left anywhere
     let heard = fence(&ctx, &mut [(m, &mut m_session), (n, &mut n_session)]).await;
-    for (recipient, heard) in [m, n].into_iter().zip(&heard) {
-        let left = fold_to_inbox(heard, &format!("{recipient}'s session"));
-        assert!(
-            left.is_empty(),
-            "{recipient}'s session still holds {left:?} after the race (told {heard:?})"
-        );
-    }
-
-    // then: no notification is left, in storage or for either recipient
-    for source_event_id in &raced {
-        assert!(
-            rows_of(&ctx, *source_event_id).await.is_empty(),
-            "a raced source event left a notification behind: {source_event_id}"
-        );
-    }
-    for recipient in [m, n] {
-        assert_eq!(listed(&ctx, recipient).await, Vec::<String>::new());
-        assert_eq!(unread(&ctx, recipient).await, 0);
-    }
+    expect_the_race_left_nothing(&ctx, [m, n], &heard, &raced).await;
 }
 
-// Implied by every withdrawal gesture: one frame nobody can read must not stand
-// between the producers and the recipients.
+// Implied by every withdrawal gesture: a frame nobody can read, or a
+// well-formed envelope around a payload the contract does not describe, must
+// not stand between the producers and the recipients, and must withdraw
+// nothing itself.
 #[tokio::test]
 #[serial_test::serial]
 async fn s38_an_undecodable_withdraw_frame_does_not_stop_later_commands() {
@@ -651,33 +959,50 @@ async fn s38_an_undecodable_withdraw_frame_does_not_stop_later_commands() {
     let kept_row = notification_of(&ctx, kept.source_event_id, m).await;
 
     // when: a frame that is no integration command at all lands on the withdraw
-    // subject, and a valid withdrawal follows it
+    // subject; then a well-formed envelope whose payload points at the kept
+    // notification's source event in a shape the contract does not describe;
+    // then a valid withdrawal
     ctx.stack
         .publish_withdraw_raw(b"\xff\xfe not an integration command")
         .await;
+    ctx.stack
+        .publish_withdraw_payload_envelope(
+            Uuid::now_v7(),
+            &json!({"source_event_id": [kept.source_event_id]}),
+            Trace::fresh(),
+        )
+        .await;
     ctx.stack.publish_withdraw(withdrawn.source_event_id).await;
 
-    // then: the withdrawal behind it is handled, and it is the first thing the
-    // session hears — the unreadable frame announced nothing
+    // then: the valid withdrawal behind them is applied, and it is the first
+    // thing the session hears — neither bad frame announced anything
     expect_withdrawn(
         &mut session,
         withdrawn_row.id,
-        "the withdrawal published behind an undecodable frame",
+        "the withdrawal published behind an undecodable frame and a bad payload",
         RECOVERY_TIMEOUT,
     )
     .await;
 
-    // then: the unreadable frame withdrew nothing else
+    // then: neither bad frame withdrew anything — the kept notification is
+    // still listed, counted and stored
     assert_eq!(listed(&ctx, m).await, vec![kept_row.id.to_string()]);
     assert_eq!(unread(&ctx, m).await, 1);
     assert!(rows_of(&ctx, withdrawn.source_event_id).await.is_empty());
+    assert_eq!(
+        notification_of(&ctx, kept.source_event_id, m).await.id,
+        kept_row.id
+    );
 
-    // then: commands of both kinds keep flowing behind it — the fence is one
-    // delivery and one withdrawal more — and nothing else was announced
+    // then: commands of both kinds keep flowing behind them — the fence is one
+    // delivery and one withdrawal more — and nothing else was announced up to
+    // it. The fence closes in a few seconds, long before an undecodable frame
+    // is redelivered (the intake holds one far longer than a storage failure),
+    // so it says nothing about what a redelivery of that frame would do.
     expect_silence_up_to_a_fence(
         &ctx,
         &mut [(m, &mut session)],
-        "the undecodable frame announces nothing, now or on a redelivery",
+        "the bad frames announce nothing",
     )
     .await;
 }
@@ -744,4 +1069,188 @@ async fn s39_recipients_a_withdrawal_does_not_concern_hear_nothing() {
     assert_eq!(unread(&ctx, p).await, 0);
     assert_eq!(listed(&ctx, m).await, Vec::<String>::new());
     assert_eq!(unread(&ctx, m).await, 0);
+}
+
+// More recipients than one announcement statement carries: the service sends
+// its per-recipient deletion facts 150 to a PostgreSQL NOTIFY statement
+// (`SIGNALS_PER_STATEMENT` in `src/notification.rs`), in recipient-id order, so
+// the lowest and the highest recipient below are announced by two different
+// statements of the same transaction.
+const MANY_RECIPIENTS: usize = 151;
+
+// Implied by "deletes its notifications for every recipient" and by every
+// session naming its own recipient's ids only: one source event delivered to
+// many recipients is withdrawn from all of them, and each session hears its
+// own id and no other.
+#[tokio::test]
+#[serial_test::serial]
+async fn s42_a_withdrawal_from_many_recipients_reaches_each_with_its_own_id_only() {
+    let ctx = TestContext::setup().await;
+    let mut recipients: Vec<Uuid> = (0..MANY_RECIPIENTS).map(|_| Uuid::now_v7()).collect();
+    recipients.sort();
+    let (lowest, highest) = (recipients[0], recipients[MANY_RECIPIENTS - 1]);
+    let mut lowest_session = ctx.instance.subscribe(&make_passport(lowest)).await;
+    let mut highest_session = ctx.instance.subscribe(&make_passport(highest)).await;
+
+    // given: one source event delivered to every one of them
+    let command = deliver(&recipients, "many_recipients", json!({}));
+    ctx.stack.publish_deliver(&command).await;
+    assert!(
+        ctx.stack
+            .wait_until(RECOVERY_TIMEOUT, || async {
+                rows_of(&ctx, command.source_event_id).await.len() == MANY_RECIPIENTS
+            })
+            .await,
+        "one notification per recipient"
+    );
+    let lowest_id = notification_of(&ctx, command.source_event_id, lowest)
+        .await
+        .id;
+    let highest_id = notification_of(&ctx, command.source_event_id, highest)
+        .await
+        .id;
+    assert_eq!(
+        expect_added(&mut lowest_session, "the lowest id's delivery").await,
+        json!(lowest_id)
+    );
+    assert_eq!(
+        expect_added(&mut highest_session, "the highest id's delivery").await,
+        json!(highest_id)
+    );
+
+    // when: the source event is withdrawn
+    ctx.stack.publish_withdraw(command.source_event_id).await;
+
+    // then: the sessions at both ends of the recipient order each hear their own
+    // id, and only it
+    expect_withdrawn(
+        &mut lowest_session,
+        lowest_id,
+        "the lowest id's session",
+        RECOVERY_TIMEOUT,
+    )
+    .await;
+    expect_withdrawn(
+        &mut highest_session,
+        highest_id,
+        "the highest id's session",
+        RECOVERY_TIMEOUT,
+    )
+    .await;
+    expect_silence_up_to_a_fence(
+        &ctx,
+        &mut [
+            (lowest, &mut lowest_session),
+            (highest, &mut highest_session),
+        ],
+        "each session hears its own deletion once",
+    )
+    .await;
+
+    // then: nothing of it is left in storage, and the withdrawal was accepted
+    assert!(
+        rows_of(&ctx, command.source_event_id).await.is_empty(),
+        "the withdrawal reaches every recipient's notification"
+    );
+    expect_accepted(&ctx, "a withdrawal from many recipients").await;
+}
+
+// Implied by "A withdrawn source event stays withdrawn" across the first start
+// of the service: commands published while no replica has ever run — so before
+// any durable exists — are consumed once one starts, withdrawals included.
+#[tokio::test]
+#[serial_test::serial]
+async fn s43_a_withdrawal_published_before_the_service_first_starts_is_applied_once_it_starts() {
+    let stack = TestStack::up().await;
+    let m = Uuid::now_v7();
+
+    // given: before any replica has ever started, a producer delivers X and
+    // withdraws it, and delivers Y. Y is the control: had the service read only
+    // what arrives after it starts, Y would be missing too, and an X left
+    // standing would be the withdraw durable starting late.
+    let withdrawn = deliver(&[m], "withdrawn_before_start", json!({}));
+    let kept = deliver(&[m], "delivered_before_start", json!({}));
+    stack.publish_deliver(&withdrawn).await;
+    stack.publish_withdraw(withdrawn.source_event_id).await;
+    stack.publish_deliver(&kept).await;
+
+    // when: the service starts for the first time
+    let instance = stack.spawn_instance(true).await;
+    let ctx = TestContext { stack, instance };
+    let mut session = ctx.instance.subscribe(&make_passport(m)).await;
+
+    // then: once the backlog is handled — the fence comes after it on both
+    // subjects — X was withdrawn and Y delivered
+    let heard = fence(&ctx, &mut [(m, &mut session)]).await;
+    assert!(
+        rows_of(&ctx, withdrawn.source_event_id).await.is_empty(),
+        "a withdrawal published before the first start is applied once it starts"
+    );
+    let kept_row = notification_of(&ctx, kept.source_event_id, m).await;
+    assert_eq!(listed(&ctx, m).await, vec![kept_row.id.to_string()]);
+    assert_eq!(unread(&ctx, m).await, 1);
+    let held = fold_to_inbox(&heard[0], "the session opened after the start");
+    assert!(
+        held.iter().all(|id| *id == json!(kept_row.id)),
+        "the session may only ever hold Y: {held:?}"
+    );
+    expect_accepted(&ctx, "the backlog published before the first start").await;
+}
+
+// Implied by "every refused command leaves a trace", which Notifier 1.0 already
+// keeps for the deliver command: a withdraw whose payload the contract does not
+// describe is refused onto the same ledger, named as a withdrawal.
+#[tokio::test]
+#[serial_test::serial]
+async fn s44_a_refused_withdrawal_is_traced_on_the_ledger_as_a_withdrawal() {
+    let ctx = TestContext::setup().await;
+    let m = Uuid::now_v7();
+    let mut session = ctx.instance.subscribe(&make_passport(m)).await;
+
+    // given: M holds a notification
+    let command = deliver(&[m], "survives_a_refused_withdrawal", json!({}));
+    ctx.stack.publish_deliver(&command).await;
+    expect_added(&mut session, "the delivery").await;
+    let delivered = notification_of(&ctx, command.source_event_id, m).await;
+
+    // when: a well-formed withdraw envelope arrives around a malformed payload
+    let (command_id, trace) = (Uuid::now_v7(), Trace::fresh());
+    let payload = json!({"source_event_id": "not a uuid"});
+    ctx.stack
+        .publish_withdraw_payload_envelope(command_id, &payload, trace)
+        .await;
+
+    // then: one ledger line names it a refused withdrawal, under the shape
+    // reason, with no recipient — a withdrawal names none
+    assert!(
+        ctx.stack
+            .wait_until(RECOVERY_TIMEOUT, || async {
+                ctx.stack.dead_letters().await.len() == 1
+            })
+            .await,
+        "a refused withdrawal must be recorded; logs:\n{}",
+        ctx.instance.logs()
+    );
+    let ledger = ctx.stack.dead_letters().await;
+    let recorded = &ledger[0];
+    assert_eq!(recorded.command_id, command_id);
+    assert_eq!(recorded.command_type, WITHDRAW_COMMAND_TYPE);
+    assert_eq!(recorded.reason, REASON_PAYLOAD_SHAPE_REJECTED);
+    assert!(
+        recorded.recipient_ids.is_empty(),
+        "a withdrawal names no recipient: {:?}",
+        recorded.recipient_ids
+    );
+    assert_eq!(recorded.command(), payload, "the payload is kept verbatim");
+    assert_eq!(recorded.correlation_id, trace.correlation_id);
+
+    // then: it withdrew nothing and announced nothing
+    expect_silence_up_to_a_fence(
+        &ctx,
+        &mut [(m, &mut session)],
+        "a refused withdrawal announces nothing",
+    )
+    .await;
+    assert_eq!(listed(&ctx, m).await, vec![delivered.id.to_string()]);
+    assert_eq!(unread(&ctx, m).await, 1);
 }

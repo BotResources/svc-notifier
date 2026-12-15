@@ -337,13 +337,30 @@ impl TestStack {
         source_event_id: Uuid,
         trace: Trace,
     ) {
+        self.publish_withdraw_payload_envelope(
+            command_id,
+            &json!({ "source_event_id": source_event_id }),
+            trace,
+        )
+        .await;
+    }
+
+    // A well-formed withdraw envelope around any payload — the frame a
+    // non-compliant producer puts on the wire when the payload is wrong but the
+    // envelope is not.
+    pub async fn publish_withdraw_payload_envelope(
+        &self,
+        command_id: Uuid,
+        payload: &Value,
+        trace: Trace,
+    ) {
         let envelope = IntegrationCommand::new(
             command_id,
             WITHDRAW_COMMAND_TYPE,
             WITHDRAW_VERSION,
             Utc::now(),
             trace.metadata(),
-            json!({ "source_event_id": source_event_id }),
+            payload.clone(),
         );
         self.nats
             .fabric()
@@ -384,8 +401,8 @@ impl TestStack {
 
     pub async fn dead_letters(&self) -> Vec<DeadLetterRecord> {
         sqlx::query_as::<_, DeadLetterRecord>(
-            "SELECT id, command_id, source_event_id, recipient_ids, command, reason, sqlstate,
-                    correlation_id, causation_id, actor_kind, actor_id, recorded_at
+            "SELECT id, command_id, command_type, source_event_id, recipient_ids, command, reason,
+                    sqlstate, correlation_id, causation_id, actor_kind, actor_id, recorded_at
              FROM dead_letters ORDER BY recorded_at, id",
         )
         .fetch_all(&self.owner_pool)
@@ -616,6 +633,12 @@ fn dsn(key: &str, default: &str) -> String {
 }
 
 impl ServiceInstance {
+    // Stops this replica — the process is killed, not drained, so the commands
+    // it had pulled and not yet acked return to the durable after its ack_wait.
+    pub async fn stop(self) {
+        self.process.shutdown().await;
+    }
+
     pub async fn graphql(&self, passport: &Passport, query: &str, vars: Value) -> Value {
         self.graphql.query(passport, query, vars).await
     }
@@ -996,6 +1019,10 @@ pub struct NotificationRecord {
 pub struct DeadLetterRecord {
     pub id: Uuid,
     pub command_id: Uuid,
+    // Since migration 0006: which command was refused, from the coordinates the
+    // frame was consumed on — a refused withdraw and a refused deliver can carry
+    // look-alike payloads.
+    pub command_type: String,
     // Nullable since migration 0003: a payload the contract refuses may carry no
     // readable source_event_id, and the ledger row must land regardless.
     pub source_event_id: Option<Uuid>,
