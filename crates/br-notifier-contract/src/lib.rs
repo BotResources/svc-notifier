@@ -22,6 +22,26 @@ pub fn deliver_command_type() -> String {
     format!("{DELIVER_AGGREGATE}.{DELIVER_VERB}")
 }
 
+pub const WITHDRAW_RECEIVER: &str = DELIVER_RECEIVER;
+pub const WITHDRAW_AGGREGATE: &str = DELIVER_AGGREGATE;
+pub const WITHDRAW_VERB: &str = "withdraw";
+pub const WITHDRAW_VERSION: u8 = 1;
+
+pub fn withdraw_coords() -> CommandCoords {
+    CommandCoords {
+        receiver: Bc::new(WITHDRAW_RECEIVER)
+            .expect("withdraw receiver is a valid coordinate segment"),
+        aggregate: Aggregate::new(WITHDRAW_AGGREGATE)
+            .expect("withdraw aggregate is a valid coordinate segment"),
+        verb: Verb::new(WITHDRAW_VERB).expect("withdraw verb is a valid coordinate segment"),
+        version: WITHDRAW_VERSION,
+    }
+}
+
+pub fn withdraw_command_type() -> String {
+    format!("{WITHDRAW_AGGREGATE}.{WITHDRAW_VERB}")
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeliverNotification {
     pub source_event_id: Uuid,
@@ -30,6 +50,11 @@ pub struct DeliverNotification {
     pub payload: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<RelativeLink>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WithdrawNotification {
+    pub source_event_id: Uuid,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,6 +261,56 @@ mod tests {
             coords.version,
         );
         assert_eq!(rendered, "integration.cmd.notifier.notification.deliver.v1");
+    }
+
+    #[test]
+    fn withdraw_wire_format_is_pinned_and_round_trips() {
+        let command = WithdrawNotification {
+            source_event_id: uuid!("0196a000-0000-7000-8000-000000000001"),
+        };
+        let expected = json!({
+            "source_event_id": "0196a000-0000-7000-8000-000000000001",
+        });
+        assert_eq!(serde_json::to_value(command).unwrap(), expected);
+        let round_tripped: WithdrawNotification = serde_json::from_value(expected).unwrap();
+        assert_eq!(round_tripped, command);
+    }
+
+    #[test]
+    fn a_withdraw_without_a_source_event_id_is_not_a_withdraw() {
+        for shape in [
+            json!({}),
+            json!({"source_event_id": "not-a-uuid"}),
+            json!({"source_event_id": null}),
+            json!("0196a000-0000-7000-8000-000000000001"),
+        ] {
+            assert!(
+                serde_json::from_value::<WithdrawNotification>(shape.clone()).is_err(),
+                "deserialized {shape}"
+            );
+        }
+    }
+
+    #[test]
+    fn withdraw_coords_render_to_the_fixed_v1_command_subject() {
+        let coords = withdraw_coords();
+        let rendered = format!(
+            "integration.cmd.{}.{}.{}.v{}",
+            coords.receiver.as_str(),
+            coords.aggregate.as_str(),
+            coords.verb.as_str(),
+            coords.version,
+        );
+        assert_eq!(
+            rendered,
+            "integration.cmd.notifier.notification.withdraw.v1"
+        );
+    }
+
+    #[test]
+    fn command_types_name_the_aggregate_and_the_verb() {
+        assert_eq!(deliver_command_type(), "notification.deliver");
+        assert_eq!(withdraw_command_type(), "notification.withdraw");
     }
 
     #[test]

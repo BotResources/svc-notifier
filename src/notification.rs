@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{Executor, Postgres, Row};
@@ -116,19 +118,65 @@ async fn signal_read(
     signal_all(tx, &signals).await
 }
 
+fn deleted_signals(recipient_id: Uuid, ids: &[Uuid]) -> impl Iterator<Item = NotificationSignal> {
+    ids.chunks(SIGNAL_ID_CHUNK)
+        .map(move |chunk| NotificationSignal::Deleted {
+            recipient_id,
+            ids: chunk.to_vec(),
+        })
+}
+
 async fn signal_deleted(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     recipient_id: Uuid,
     ids: &[Uuid],
 ) -> Result<(), sqlx::Error> {
-    let signals: Vec<NotificationSignal> = ids
-        .chunks(SIGNAL_ID_CHUNK)
-        .map(|chunk| NotificationSignal::Deleted {
-            recipient_id,
-            ids: chunk.to_vec(),
+    let signals: Vec<NotificationSignal> = deleted_signals(recipient_id, ids).collect();
+    signal_all(tx, &signals).await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeletedNotification {
+    pub recipient_id: Uuid,
+    pub id: Uuid,
+}
+
+// One `Deleted` fact per affected recipient (split only past SIGNAL_ID_CHUNK
+// ids), so a recipient's sessions learn every deletion at once and nobody else
+// hears of it.
+fn deleted_signals_per_recipient(deleted: &[DeletedNotification]) -> Vec<NotificationSignal> {
+    let mut by_recipient: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
+    for row in deleted {
+        by_recipient
+            .entry(row.recipient_id)
+            .or_default()
+            .push(row.id);
+    }
+    by_recipient
+        .iter()
+        .flat_map(|(recipient_id, ids)| deleted_signals(*recipient_id, ids))
+        .collect()
+}
+
+pub async fn delete_source_event(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    source_event_id: Uuid,
+) -> Result<Vec<DeletedNotification>, sqlx::Error> {
+    let rows = sqlx::query(
+        "DELETE FROM notifications WHERE source_event_id = $1 RETURNING id, recipient_id",
+    )
+    .bind(source_event_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let deleted: Vec<DeletedNotification> = rows
+        .iter()
+        .map(|row| DeletedNotification {
+            recipient_id: row.get("recipient_id"),
+            id: row.get("id"),
         })
         .collect();
-    signal_all(tx, &signals).await
+    signal_all(tx, &deleted_signals_per_recipient(&deleted)).await?;
+    Ok(deleted)
 }
 
 pub async fn insert_notifications(
@@ -381,6 +429,63 @@ mod tests {
         })
         .unwrap();
         assert_eq!(value["type"], "deleted");
+    }
+
+    fn deleted_ids(signal: &NotificationSignal) -> (Uuid, Vec<Uuid>) {
+        match signal {
+            NotificationSignal::Deleted { recipient_id, ids } => (*recipient_id, ids.clone()),
+            other => panic!("a withdrawal announces deletions only, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_withdrawal_announces_one_deletion_to_each_affected_recipient() {
+        let m = Uuid::now_v7();
+        let n = Uuid::now_v7();
+        let for_m = Uuid::now_v7();
+        let for_n = Uuid::now_v7();
+        let signals = deleted_signals_per_recipient(&[
+            DeletedNotification {
+                recipient_id: m,
+                id: for_m,
+            },
+            DeletedNotification {
+                recipient_id: n,
+                id: for_n,
+            },
+        ]);
+        let mut announced: Vec<(Uuid, Vec<Uuid>)> = signals.iter().map(deleted_ids).collect();
+        announced.sort();
+        let mut expected = vec![(m, vec![for_m]), (n, vec![for_n])];
+        expected.sort();
+        assert_eq!(announced, expected);
+    }
+
+    #[test]
+    fn a_withdrawal_that_deleted_nothing_announces_nothing() {
+        assert!(deleted_signals_per_recipient(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_recipient_s_deletions_share_one_signal_until_the_payload_limit_splits_them() {
+        let recipient_id = Uuid::now_v7();
+        let deleted: Vec<DeletedNotification> = (0..SIGNAL_ID_CHUNK + 1)
+            .map(|_| DeletedNotification {
+                recipient_id,
+                id: Uuid::now_v7(),
+            })
+            .collect();
+        let signals = deleted_signals_per_recipient(&deleted);
+        let sizes: Vec<usize> = signals.iter().map(|s| deleted_ids(s).1.len()).collect();
+        assert_eq!(sizes, vec![SIGNAL_ID_CHUNK, 1]);
+        let mut announced: Vec<Uuid> = signals.iter().flat_map(|s| deleted_ids(s).1).collect();
+        let mut expected: Vec<Uuid> = deleted.iter().map(|row| row.id).collect();
+        announced.sort();
+        expected.sort();
+        assert_eq!(
+            announced, expected,
+            "every deleted id is announced exactly once"
+        );
     }
 
     const PG_NOTIFY_PAYLOAD_LIMIT: usize = 8000;

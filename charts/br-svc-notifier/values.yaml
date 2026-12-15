@@ -12,12 +12,14 @@ imagePullSecrets: []
 
 replicaCount: 1
 
-# Rollout strategy. Recreate (not RollingUpdate): the single instance holds
-# only per-connection subscription state, so a deploy drops every live
-# subscription and the frontend reconnects (see the README reconnect
-# protocol). Recreate keeps at most one instance during a release; correctness
-# does not depend on it (pushes derive from committed PG state), but it avoids
-# two instances briefly contending on one PORT/PVC-less deployment.
+# Rollout strategy. Recreate (not RollingUpdate): every old pod stops before
+# a new one starts. A deploy drops every live subscription and the frontend
+# reconnects (see the README reconnect protocol). Between two 1.1.x releases
+# correctness does not depend on it (pushes derive from committed PG state).
+# On the upgrade from 1.0.x it does: a 1.0 pod running beside a 1.1 pod can
+# recreate a withdrawn notification, so keep Recreate for that upgrade, and
+# let no producer publish a withdraw before every pod runs 1.1 (CHANGELOG
+# 1.1.0, "Upgrade").
 strategy:
   type: Recreate
 
@@ -35,7 +37,10 @@ port: 8010
 #                          both subject to user-scoped RLS; the listener
 #                          re-reads each signalled row under the recipient's
 #                          own scope, never across recipients
-#   svc_notifier_ingest — NATS consumer, INSERT+SELECT on notifications only
+#   svc_notifier_ingest — NATS consumer: SELECT, INSERT, DELETE on
+#                          notifications (DELETE for withdrawals);
+#                          SELECT, INSERT on withdrawn_source_events;
+#                          SELECT, INSERT, DELETE on dead_letters
 postgres:
   existingSecret: "br-svc-notifier-postgres"
   # Keys inside the Secret. Values must be full postgres:// DSNs.

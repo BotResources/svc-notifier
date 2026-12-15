@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use br_core_auth::{Passport, PassportBuilder, PassportHeader};
-use br_core_integration::{Actor, EventMetadata, UserId};
+use br_core_integration::{Actor, Aggregate, Bc, CommandCoords, EventMetadata, UserId, Verb};
 use br_notifier_contract::DeliverNotification;
 use br_notifier_publisher::NotifierPublisher;
 use br_test_harness::{
     BootOutcome, FabricTestNats, GraphqlClient, SpawnedProcess, SseSubscription,
 };
-use br_util_nats_fabric::IntegrationCommand;
+use br_util_nats_fabric::{IntegrationCommand, command_subject};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -119,6 +119,7 @@ pub const REASON_PAYLOAD_SHAPE_REJECTED: &str = "payload_shape_rejected";
 pub const REASON_NO_RECIPIENTS: &str = "no_recipients";
 pub const REASON_STORAGE_REJECTED: &str = "storage_rejected";
 pub const REASON_TEMPLATE_REJECTED: &str = "template_rejected";
+pub const REASON_ENVELOPE_TYPE_REJECTED: &str = "envelope_type_rejected";
 
 // The intake logs JetStream's own redelivery counter on both settlement paths a
 // scenario cares about: a held frame (transient failure) and an abandoned one.
@@ -212,6 +213,16 @@ impl TestStack {
                  in this run: {error}"
             ),
         }
+
+        // s45 takes LOGIN away from the app role for a moment, so the
+        // service's notification listener cannot reconnect while a withdrawal
+        // lands. Same self-healing rule as the ledger grant above: a panic
+        // between its revoke and its restore must not leave every later
+        // scenario unable to open an app connection.
+        sqlx::query("ALTER ROLE svc_notifier_app LOGIN")
+            .execute(&owner_pool)
+            .await
+            .ok();
 
         let nats = FabricTestNats::start().await;
 
@@ -317,6 +328,87 @@ impl TestStack {
             .expect("publish the deliver envelope over the fabric");
     }
 
+    // The withdraw command, on the wire the approved intent declares and built
+    // from that text alone: the contract crate carries no withdraw type yet, and
+    // the oracle must not wait for the implementation to hand it one. The
+    // payload is the declared JSON, the envelope the standard IntegrationCommand,
+    // the subject the typed coordinates below — still the Fabric, never a
+    // hand-built subject.
+    pub async fn publish_withdraw(&self, source_event_id: Uuid) {
+        self.publish_withdraw_envelope(Uuid::now_v7(), source_event_id, Trace::fresh())
+            .await;
+    }
+
+    // Same frame under a caller-chosen command_id and producer trace, so a
+    // scenario can replay the very same withdrawal, or have it sent by a producer
+    // other than the one that delivered.
+    pub async fn publish_withdraw_envelope(
+        &self,
+        command_id: Uuid,
+        source_event_id: Uuid,
+        trace: Trace,
+    ) {
+        self.publish_withdraw_payload_envelope(
+            command_id,
+            &json!({ "source_event_id": source_event_id }),
+            trace,
+        )
+        .await;
+    }
+
+    // A well-formed withdraw envelope around any payload — the frame a
+    // non-compliant producer puts on the wire when the payload is wrong but the
+    // envelope is not.
+    pub async fn publish_withdraw_payload_envelope(
+        &self,
+        command_id: Uuid,
+        payload: &Value,
+        trace: Trace,
+    ) {
+        self.publish_envelope_on_withdraw_subject(
+            command_id,
+            WITHDRAW_COMMAND_TYPE,
+            WITHDRAW_VERSION,
+            payload,
+            trace,
+        )
+        .await;
+    }
+
+    // Any envelope on the withdraw coordinates, its command_type and version
+    // included — the frame a producer emits when it puts the wrong command, or
+    // the wrong version of it, on this subject.
+    pub async fn publish_envelope_on_withdraw_subject(
+        &self,
+        command_id: Uuid,
+        command_type: &str,
+        version: u8,
+        payload: &Value,
+        trace: Trace,
+    ) {
+        let envelope = IntegrationCommand::new(
+            command_id,
+            command_type,
+            version,
+            Utc::now(),
+            trace.metadata(),
+            payload.clone(),
+        );
+        self.nats
+            .fabric()
+            .publish_command(&withdraw_coords(), &envelope)
+            .await
+            .expect("publish the withdraw envelope over the fabric");
+    }
+
+    // Bytes no producer library would emit, on the withdraw coordinates — the
+    // frame an intake cannot decode at all.
+    pub async fn publish_withdraw_raw(&self, bytes: &[u8]) {
+        self.nats
+            .publish_command_raw(&withdraw_coords(), bytes)
+            .await;
+    }
+
     pub async fn publish_dead_subject(&self, subject: &str, bytes: &[u8]) {
         self.nats.publish_dead_subject(subject, bytes).await;
     }
@@ -341,8 +433,8 @@ impl TestStack {
 
     pub async fn dead_letters(&self) -> Vec<DeadLetterRecord> {
         sqlx::query_as::<_, DeadLetterRecord>(
-            "SELECT id, command_id, source_event_id, recipient_ids, command, reason, sqlstate,
-                    correlation_id, causation_id, actor_kind, actor_id, recorded_at
+            "SELECT id, command_id, command_type, source_event_id, recipient_ids, command, reason,
+                    sqlstate, correlation_id, causation_id, actor_kind, actor_id, recorded_at
              FROM dead_letters ORDER BY recorded_at, id",
         )
         .fetch_all(&self.owner_pool)
@@ -573,6 +665,12 @@ fn dsn(key: &str, default: &str) -> String {
 }
 
 impl ServiceInstance {
+    // Stops this replica — the process is killed, not drained, so the commands
+    // it had pulled and not yet acked return to the durable after its ack_wait.
+    pub async fn stop(self) {
+        self.process.shutdown().await;
+    }
+
     pub async fn graphql(&self, passport: &Passport, query: &str, vars: Value) -> Value {
         self.graphql.query(passport, query, vars).await
     }
@@ -790,6 +888,20 @@ impl UnreadSseSession {
         }
     }
 
+    // Reads the next frame, whichever it is — an event or a verdict — failing
+    // loud on a close or silence. For a scenario where the service may answer
+    // either way, and the caller tells them apart by `errors`.
+    pub async fn expect_event_or_verdict(&mut self, what: &str, window: Duration) -> Value {
+        match self.read(window).await {
+            FrameRead::Payload(payload) => payload,
+            FrameRead::Ended => panic!("{what}: the stream ended without an event or a verdict"),
+            FrameRead::Quiet => panic!(
+                "{what}: neither an event nor a verdict within {window:?} — the session is \
+                 open and silent, so whatever it missed it will never learn"
+            ),
+        }
+    }
+
     // Proves the stream is *closed*, not merely quiet: a disconnection the
     // client must act on, rather than an idle connection it would keep folding
     // into.
@@ -953,6 +1065,10 @@ pub struct NotificationRecord {
 pub struct DeadLetterRecord {
     pub id: Uuid,
     pub command_id: Uuid,
+    // Since migration 0006: which command was refused, from the coordinates the
+    // frame was consumed on — a refused withdraw and a refused deliver can carry
+    // look-alike payloads.
+    pub command_type: String,
     // Nullable since migration 0003: a payload the contract refuses may carry no
     // readable source_event_id, and the ledger row must land regardless.
     pub source_event_id: Option<Uuid>,
@@ -1031,6 +1147,29 @@ pub fn make_service_passport(service_account_id: Uuid) -> Passport {
     PassportBuilder::new()
         .user_id(service_account_id)
         .build_service()
+}
+
+// The withdraw offer as the approved intent words it (Notifier 1.1, new offer
+// owned by notifier): subject `integration.cmd.notifier.notification.withdraw.v1`
+// on INTEGRATION_CMD, command_type "notification.withdraw", schema version 1,
+// payload `{ "source_event_id": UUID }`. Spelled out here rather than imported:
+// the oracle pins the declared wire, not whatever the implementation exports.
+pub const WITHDRAW_SUBJECT: &str = "integration.cmd.notifier.notification.withdraw.v1";
+pub const WITHDRAW_COMMAND_TYPE: &str = "notification.withdraw";
+pub const WITHDRAW_VERSION: u8 = 1;
+
+pub fn withdraw_coords() -> CommandCoords {
+    let coords = CommandCoords {
+        receiver: Bc::new("notifier").expect("notifier is a valid coordinate segment"),
+        aggregate: Aggregate::new("notification")
+            .expect("notification is a valid coordinate segment"),
+        verb: Verb::new("withdraw").expect("withdraw is a valid coordinate segment"),
+        version: WITHDRAW_VERSION,
+    };
+    // the typed coordinates must render to the declared subject, or every
+    // withdrawal below would be published somewhere the offer never named
+    assert_eq!(command_subject(&coords), WITHDRAW_SUBJECT);
+    coords
 }
 
 pub fn deliver(recipients: &[Uuid], template: &str, payload: Value) -> DeliverNotification {

@@ -8,6 +8,29 @@ It is versioned independently of the `svc-notifier` service crate.
 
 ## [Unreleased]
 
+## 0.5.0 - 2026-12-15
+
+### Added
+
+- **`NotifierPublisher::withdraw(&WithdrawNotification, EventMetadata)`** —
+  publishes the v1 withdraw command on `withdraw_coords()` (the fixed subject
+  `integration.cmd.notifier.notification.withdraw.v1` on `INTEGRATION_CMD`),
+  wrapped in the standard `IntegrationCommand` envelope: fresh UUIDv7 command
+  id, command type `notification.withdraw`, version `1`, the caller's
+  metadata.
+- Tests: the withdraw subject is pinned, and a real-infra test (ignored by
+  default, needs `nats-server`) consumes a published withdraw back on its
+  coordinates.
+
+### Changed
+
+- Depends on `br-notifier-contract` 0.6.0 (additive: the withdraw command).
+- `PublishError::Publish` displays `could not publish the notifier command: …`
+  instead of naming the deliver command, since it now covers both. The
+  variant and its `FabricError` source are unchanged.
+- `deliver` and `withdraw` share one private envelope builder; the deliver
+  envelope is unchanged.
+
 ## 0.4.0 - 2026-12-09
 
 ### Changed

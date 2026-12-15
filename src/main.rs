@@ -2,6 +2,7 @@ mod graphql;
 mod intake;
 mod notification;
 mod realtime;
+mod withdrawal;
 
 use std::time::Duration;
 
@@ -67,9 +68,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|_| "DATABASE_URL_INGEST is required when NATS_URL is set")?;
         let ingest_pool = ingest_pool(&ingest_url).await?;
         let fabric = connect_fabric(&nats_url).await?;
-        let consumer = intake::bind(&fabric).await?;
+        let consumers = intake::bind(&fabric).await?;
         let intake = tokio::spawn(intake::consume(
-            consumer,
+            consumers,
             ingest_pool.clone(),
             readiness.clone(),
             shutdown_tx.clone(),
