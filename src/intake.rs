@@ -2,7 +2,8 @@ use std::time::Duration;
 
 use br_core_events::Actor;
 use br_notifier_contract::{
-    DeliverNotification, RelativeLink, WithdrawNotification, deliver_coords, withdraw_coords,
+    DeliverNotification, RelativeLink, WITHDRAW_VERSION, WithdrawNotification, deliver_coords,
+    withdraw_coords,
 };
 use br_util_axum_readiness::ReadinessHandle;
 use br_util_nats_fabric::{
@@ -21,11 +22,14 @@ use crate::withdrawal::{DeliveryGate, gate_delivery, withdraw};
 // The deliver durable keeps the name, filter and ack floor it had in 1.0, so an
 // upgrade neither loses nor replays a deliver command. The withdraw command
 // gets a durable of its own instead of widening that one: the fabric binds a
-// command durable on exactly one coordinate filter, and during a rollout a
-// 1.0 replica bound to a widened durable would rewrite its filter and refuse
-// withdraw frames as payload_shape_rejected, terminating them. Created with
-// deliver_policy All, the new durable also picks up the withdrawals published
-// before the first 1.1 replica booted, within the stream's retention.
+// command durable on exactly one coordinate filter, so a 1.0 replica bound to a
+// widened durable would rewrite its filter and refuse withdraw frames as
+// payload_shape_rejected, terminating them. A separate durable is not a
+// mixed-version guarantee, though: a 1.0 replica handles a deliver without the
+// source-event lock and without reading withdrawn_source_events, so it can
+// recreate a withdrawn notification. Withdrawal therefore holds only once every
+// replica runs 1.1; the upgrade is a Recreate, and no producer may publish a
+// withdraw before it completes (CHANGELOG 1.1.0, "Upgrade").
 const DELIVER_DURABLE: &str = "svc-notifier";
 const WITHDRAW_DURABLE: &str = "svc-notifier-withdraw";
 const NAK_DELAY: Duration = Duration::from_secs(1);
@@ -35,6 +39,7 @@ const NAK_DELAY: Duration = Duration::from_secs(1);
 // one NAK_DELAY is tuned for, and mixing the two made an unreadable frame beat a
 // drum once a second in the loop and in the logs for as long as it stayed there.
 const UNDECODABLE_NAK_DELAY: Duration = Duration::from_secs(30);
+// Per command kind: a healthy durable must not hide a failing one.
 const MAX_CONSECUTIVE_RECV_ERRORS: u32 = 10;
 const PERMANENTLY_INVALID_SQLSTATE_CLASSES: [&str; 2] = ["22", "23"];
 
@@ -42,8 +47,18 @@ const DEAD_LETTER_RETENTION_DAYS: i32 = 90;
 const PURGE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 const DEAD_LETTERS_TOTAL: &str = "notifier_intake_dead_letters_total";
+// The unlabelled transient series predate the withdraw command and keep their
+// meaning for every alert built on them: the counter sums both commands, the
+// gauge reports the worse of the two streaks. The per-command series carry the
+// `command_type` label under names of their own, so an unlabelled read of the
+// historical names never lands on a labelled sample.
 const TRANSIENT_FAILURES_TOTAL: &str = "notifier_intake_transient_failures_total";
 const CONSECUTIVE_TRANSIENT_FAILURES: &str = "notifier_intake_consecutive_transient_failures";
+const COMMAND_TRANSIENT_FAILURES_TOTAL: &str = "notifier_intake_command_transient_failures_total";
+const COMMAND_CONSECUTIVE_TRANSIENT_FAILURES: &str =
+    "notifier_intake_command_consecutive_transient_failures";
+const RECV_ERRORS_TOTAL: &str = "notifier_intake_recv_errors_total";
+const COMMAND_TYPE_LABEL: &str = "command_type";
 const UNDECODABLE_DELIVERIES_TOTAL: &str = "notifier_intake_undecodable_deliveries_total";
 const LEDGER_FAILURES_TOTAL: &str = "notifier_intake_ledger_failures_total";
 const PURGE_PASSES_TOTAL: &str = "notifier_intake_dead_letter_purge_passes_total";
@@ -57,6 +72,8 @@ enum CommandKind {
 }
 
 impl CommandKind {
+    const ALL: [Self; 2] = [Self::Deliver, Self::Withdraw];
+
     const fn command_type(self) -> &'static str {
         match self {
             Self::Deliver => "notification.deliver",
@@ -80,6 +97,7 @@ enum Verdict {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeadLetterReason {
+    EnvelopeTypeRejected,
     PayloadShapeRejected,
     RelativeLinkRejected,
     NoRecipients,
@@ -90,6 +108,7 @@ enum DeadLetterReason {
 impl DeadLetterReason {
     const fn as_str(self) -> &'static str {
         match self {
+            Self::EnvelopeTypeRejected => "envelope_type_rejected",
             Self::PayloadShapeRejected => "payload_shape_rejected",
             Self::RelativeLinkRejected => "relative_link_rejected",
             Self::NoRecipients => "no_recipients",
@@ -121,9 +140,16 @@ struct Rejection {
     detail: String,
 }
 
+#[derive(Debug)]
+struct EnvelopeType {
+    command_type: String,
+    version: u8,
+}
+
 struct Received<'a> {
     kind: CommandKind,
     trace: Trace,
+    envelope: EnvelopeType,
     command: &'a Value,
     delivered_count: Option<i64>,
 }
@@ -198,7 +224,19 @@ fn describe_intake_metrics() {
     );
     describe_gauge!(
         CONSECUTIVE_TRANSIENT_FAILURES,
-        "Consecutive transient storage failures, reset by the first completed write — non-zero and rising means a storage outage"
+        "Consecutive transient storage failures of the worse of the two commands, each reset only by a completed write of the same command — non-zero and rising means a storage outage"
+    );
+    describe_counter!(
+        COMMAND_TRANSIENT_FAILURES_TOTAL,
+        "Commands held on the stream after a storage failure a retry could clear, by command_type"
+    );
+    describe_gauge!(
+        COMMAND_CONSECUTIVE_TRANSIENT_FAILURES,
+        "Consecutive transient storage failures by command_type, reset only by a completed write of the same command"
+    );
+    describe_counter!(
+        RECV_ERRORS_TOTAL,
+        "Errors pulling the next frame from a durable, by command_type — the intake fails loud after a run of them on one durable"
     );
     describe_counter!(
         UNDECODABLE_DELIVERIES_TOTAL,
@@ -221,6 +259,10 @@ fn describe_intake_metrics() {
         "Dead-letter retention passes that failed — rows are kept past their retention until one succeeds"
     );
     gauge!(CONSECUTIVE_TRANSIENT_FAILURES).set(0.0);
+    for kind in CommandKind::ALL {
+        gauge!(COMMAND_CONSECUTIVE_TRANSIENT_FAILURES, COMMAND_TYPE_LABEL => kind.command_type())
+            .set(0.0);
+    }
     // The retention alert reads the *absence* of a passing pass, and an absent
     // series is not a zero one: without this the alert would stay silent in the
     // exact case it exists for, a pass that has never once succeeded.
@@ -234,17 +276,16 @@ pub async fn consume(
     shutdown_tx: watch::Sender<bool>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut consecutive_errors: u32 = 0;
-    let mut transient_streak: u64 = 0;
+    let mut health = IntakeHealth::default();
     loop {
         tokio::select! {
             biased;
             _ = shutdown.changed() => break,
             (kind, received) = intake.recv() => match received {
                 Ok(Some(delivered)) => {
-                    consecutive_errors = 0;
+                    health.record_receipt(kind);
                     let verdict = handle(&ingest_pool, kind, delivered).await;
-                    transient_streak = observe(verdict, transient_streak);
+                    observe(&mut health, kind, verdict);
                 }
                 Ok(None) => {
                     tracing::error!(command_type = kind.command_type(), "intake stream closed");
@@ -252,7 +293,8 @@ pub async fn consume(
                     break;
                 }
                 Err(error) => {
-                    consecutive_errors += 1;
+                    let consecutive_errors = health.record_recv_error(kind);
+                    counter!(RECV_ERRORS_TOTAL, COMMAND_TYPE_LABEL => kind.command_type()).increment(1);
                     tracing::warn!(%error, consecutive_errors, command_type = kind.command_type(), "intake recv error");
                     if consecutive_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
                         fail_loud(&readiness, &shutdown_tx, "intake recv errors past the budget");
@@ -279,13 +321,72 @@ fn transient_streak_after(verdict: Verdict, streak: u64) -> u64 {
     }
 }
 
-fn observe(verdict: Verdict, streak: u64) -> u64 {
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct CommandHealth {
+    recv_errors: u32,
+    transient_streak: u64,
+}
+
+// The two durables fail independently — a deleted durable, a revoked
+// permission or a poisoned filter hits one of them — so each keeps its own
+// receive-error budget and transient streak, and only a frame of the same
+// command resets them. A shared count would let a busy deliver durable reset
+// the budget of a dead withdraw durable forever.
+#[derive(Debug, Default)]
+struct IntakeHealth {
+    deliver: CommandHealth,
+    withdraw: CommandHealth,
+}
+
+impl IntakeHealth {
+    #[cfg(test)]
+    const fn of(&self, kind: CommandKind) -> CommandHealth {
+        match kind {
+            CommandKind::Deliver => self.deliver,
+            CommandKind::Withdraw => self.withdraw,
+        }
+    }
+
+    const fn of_mut(&mut self, kind: CommandKind) -> &mut CommandHealth {
+        match kind {
+            CommandKind::Deliver => &mut self.deliver,
+            CommandKind::Withdraw => &mut self.withdraw,
+        }
+    }
+
+    fn record_receipt(&mut self, kind: CommandKind) {
+        self.of_mut(kind).recv_errors = 0;
+    }
+
+    fn record_recv_error(&mut self, kind: CommandKind) -> u32 {
+        let health = self.of_mut(kind);
+        health.recv_errors = health.recv_errors.saturating_add(1);
+        health.recv_errors
+    }
+
+    fn record_verdict(&mut self, kind: CommandKind, verdict: Verdict) -> u64 {
+        let health = self.of_mut(kind);
+        health.transient_streak = transient_streak_after(verdict, health.transient_streak);
+        health.transient_streak
+    }
+
+    fn worst_transient_streak(&self) -> u64 {
+        self.deliver
+            .transient_streak
+            .max(self.withdraw.transient_streak)
+    }
+}
+
+fn observe(health: &mut IntakeHealth, kind: CommandKind, verdict: Verdict) {
     if verdict == Verdict::Failed(FailureClass::Transient) {
         counter!(TRANSIENT_FAILURES_TOTAL).increment(1);
+        counter!(COMMAND_TRANSIENT_FAILURES_TOTAL, COMMAND_TYPE_LABEL => kind.command_type())
+            .increment(1);
     }
-    let streak = transient_streak_after(verdict, streak);
-    gauge!(CONSECUTIVE_TRANSIENT_FAILURES).set(streak as f64);
-    streak
+    let streak = health.record_verdict(kind, verdict);
+    gauge!(COMMAND_CONSECUTIVE_TRANSIENT_FAILURES, COMMAND_TYPE_LABEL => kind.command_type())
+        .set(streak as f64);
+    gauge!(CONSECUTIVE_TRANSIENT_FAILURES).set(health.worst_transient_streak() as f64);
 }
 
 async fn handle(
@@ -293,7 +394,7 @@ async fn handle(
     kind: CommandKind,
     delivered: Delivered<IntegrationCommand<Value>>,
 ) -> Verdict {
-    let (payload, trace) = match delivered.payload() {
+    let (payload, trace, envelope) = match delivered.payload() {
         Ok(envelope) => (
             envelope.payload.clone(),
             Trace {
@@ -302,6 +403,10 @@ async fn handle(
                 causation_id: envelope.metadata.causation_id,
                 actor_kind: actor_kind(&envelope.metadata.actor),
                 actor_id: envelope.metadata.actor.id(),
+            },
+            EnvelopeType {
+                command_type: envelope.command_type.clone(),
+                version: envelope.version,
             },
         ),
         Err(error) => {
@@ -320,6 +425,7 @@ async fn handle(
     let received = Received {
         kind,
         trace,
+        envelope,
         command: &payload,
         delivered_count: delivered.delivered_count(),
     };
@@ -388,7 +494,9 @@ async fn handle_deliver(pool: &PgPool, received: &Received<'_>) -> Option<Failur
 }
 
 async fn handle_withdraw(pool: &PgPool, received: &Received<'_>) -> Option<FailureClass> {
-    let command = match validate_withdraw(received.command) {
+    let command = match check_withdraw_envelope(&received.envelope)
+        .and_then(|()| validate_withdraw(received.command))
+    {
         Ok(command) => command,
         Err(rejection) => {
             let abandoned = Abandoned {
@@ -419,6 +527,25 @@ async fn handle_withdraw(pool: &PgPool, received: &Received<'_>) -> Option<Failu
             Some(triage(pool, received, Some(command.source_event_id), &[], &error).await)
         }
     }
+}
+
+// A withdraw destroys data for every recipient, so a frame that reached the
+// withdraw coordinates while its envelope names another command or another
+// schema version is refused before anything is deleted: the subject routed it
+// here, but the producer did not say "withdraw, version 1". The deliver path
+// keeps its sealed 1.0 behaviour and does not read these two fields.
+fn check_withdraw_envelope(envelope: &EnvelopeType) -> Result<(), Rejection> {
+    let expected_type = CommandKind::Withdraw.command_type();
+    if envelope.command_type == expected_type && envelope.version == WITHDRAW_VERSION {
+        return Ok(());
+    }
+    Err(Rejection {
+        reason: DeadLetterReason::EnvelopeTypeRejected,
+        detail: format!(
+            "the envelope names command_type {:?} version {}, the withdraw coordinates carry {expected_type:?} version {WITHDRAW_VERSION}",
+            envelope.command_type, envelope.version
+        ),
+    })
 }
 
 fn validate_withdraw(payload: &Value) -> Result<WithdrawNotification, Rejection> {
@@ -936,14 +1063,65 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_withdraw_still_yields_its_source_event_for_the_ledger() {
-        let refused =
-            json!({"source_event_id": "0196a000-0000-7000-8000-000000000001", "extra": 1});
+    fn a_withdraw_carrying_an_unknown_field_is_accepted() {
+        let command = validate_withdraw(&json!({
+            "source_event_id": "0196a000-0000-7000-8000-000000000001",
+            "extra": 1,
+        }))
+        .expect("an unknown field does not make a withdraw unreadable");
         assert_eq!(
-            traced_source_event_id(&refused).map(|id| id.to_string()),
+            command.source_event_id.to_string(),
+            "0196a000-0000-7000-8000-000000000001"
+        );
+    }
+
+    fn envelope(command_type: &str, version: u8) -> EnvelopeType {
+        EnvelopeType {
+            command_type: command_type.to_owned(),
+            version,
+        }
+    }
+
+    #[test]
+    fn a_withdraw_envelope_naming_withdraw_v1_is_accepted() {
+        assert!(
+            check_withdraw_envelope(&envelope(
+                &br_notifier_contract::withdraw_command_type(),
+                br_notifier_contract::WITHDRAW_VERSION
+            ))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_withdraw_frame_whose_envelope_names_another_command_or_version_is_refused() {
+        for mismatched in [
+            envelope("notification.deliver", 1),
+            envelope("notification.withdraw", 2),
+            envelope("notification.withdraw", 0),
+            envelope("", 1),
+            envelope("NOTIFICATION.WITHDRAW", 1),
+        ] {
+            let rejection = check_withdraw_envelope(&mismatched)
+                .err()
+                .unwrap_or_else(|| panic!("{mismatched:?} must be refused"));
+            assert_eq!(
+                rejection.reason,
+                DeadLetterReason::EnvelopeTypeRejected,
+                "a destructive command is only applied when its envelope says what it is: {mismatched:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_withdraw_refused_for_its_envelope_still_yields_its_source_event_for_the_ledger() {
+        let payload = json!({"source_event_id": "0196a000-0000-7000-8000-000000000001"});
+        assert!(check_withdraw_envelope(&envelope("notification.deliver", 1)).is_err());
+        assert_eq!(
+            traced_source_event_id(&payload).map(|id| id.to_string()),
             Some("0196a000-0000-7000-8000-000000000001".to_owned())
         );
-        assert!(traced_recipient_ids(&refused).is_empty());
+        assert!(traced_recipient_ids(&payload).is_empty());
     }
 
     #[test]
@@ -981,6 +1159,10 @@ mod tests {
             (DeadLetterReason::NoRecipients, "no_recipients"),
             (DeadLetterReason::TemplateRejected, "template_rejected"),
             (DeadLetterReason::StorageRejected, "storage_rejected"),
+            (
+                DeadLetterReason::EnvelopeTypeRejected,
+                "envelope_type_rejected",
+            ),
         ] {
             assert_eq!(reason.as_str(), code);
         }
@@ -1074,5 +1256,98 @@ mod tests {
             streak,
             "a frame that never reached storage says nothing about it"
         );
+    }
+
+    #[test]
+    fn a_receipt_on_one_durable_never_resets_the_other_ones_recv_budget() {
+        let mut health = IntakeHealth::default();
+        for _ in 0..MAX_CONSECUTIVE_RECV_ERRORS - 1 {
+            health.record_recv_error(CommandKind::Withdraw);
+            health.record_receipt(CommandKind::Deliver);
+        }
+        assert_eq!(
+            health.record_recv_error(CommandKind::Withdraw),
+            MAX_CONSECUTIVE_RECV_ERRORS,
+            "a busy deliver durable must not keep a dead withdraw durable under the budget"
+        );
+        assert_eq!(health.of(CommandKind::Deliver).recv_errors, 0);
+    }
+
+    #[test]
+    fn a_receipt_resets_the_recv_budget_of_its_own_durable() {
+        let mut health = IntakeHealth::default();
+        for kind in CommandKind::ALL {
+            health.record_recv_error(kind);
+            health.record_recv_error(kind);
+            health.record_receipt(kind);
+            assert_eq!(health.of(kind).recv_errors, 0, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_completed_write_ends_only_the_streak_of_its_own_command() {
+        let mut health = IntakeHealth::default();
+        for _ in 0..3 {
+            health.record_verdict(
+                CommandKind::Withdraw,
+                Verdict::Failed(FailureClass::Transient),
+            );
+        }
+        assert_eq!(
+            health.record_verdict(CommandKind::Deliver, Verdict::Written),
+            0
+        );
+        assert_eq!(
+            health.of(CommandKind::Withdraw).transient_streak,
+            3,
+            "a deliver landing must not hide withdrawals still held by storage"
+        );
+        assert_eq!(
+            health.record_verdict(CommandKind::Withdraw, Verdict::Written),
+            0
+        );
+    }
+
+    #[test]
+    fn the_unlabelled_streak_reports_the_worse_of_the_two_commands() {
+        let mut health = IntakeHealth::default();
+        assert_eq!(health.worst_transient_streak(), 0);
+        health.record_verdict(
+            CommandKind::Deliver,
+            Verdict::Failed(FailureClass::Transient),
+        );
+        for _ in 0..4 {
+            health.record_verdict(
+                CommandKind::Withdraw,
+                Verdict::Failed(FailureClass::Transient),
+            );
+        }
+        assert_eq!(health.worst_transient_streak(), 4);
+        health.record_verdict(CommandKind::Withdraw, Verdict::Failed(FailureClass::Poison));
+        assert_eq!(
+            health.worst_transient_streak(),
+            1,
+            "the deliver streak is still running"
+        );
+        health.record_verdict(CommandKind::Deliver, Verdict::NotAttempted);
+        assert_eq!(health.worst_transient_streak(), 1);
+        health.record_verdict(CommandKind::Deliver, Verdict::Written);
+        assert_eq!(health.worst_transient_streak(), 0);
+    }
+
+    #[test]
+    fn the_per_command_series_never_share_a_name_with_an_unlabelled_one() {
+        for labelled in [
+            COMMAND_TRANSIENT_FAILURES_TOTAL,
+            COMMAND_CONSECUTIVE_TRANSIENT_FAILURES,
+            RECV_ERRORS_TOTAL,
+        ] {
+            for unlabelled in [TRANSIENT_FAILURES_TOTAL, CONSECUTIVE_TRANSIENT_FAILURES] {
+                assert_ne!(
+                    labelled, unlabelled,
+                    "an unlabelled read of {unlabelled} must never land on a labelled sample"
+                );
+            }
+        }
     }
 }

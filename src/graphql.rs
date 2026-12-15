@@ -218,13 +218,25 @@ impl SubscriptionRoot {
 
 const SUBSCRIPTION_LAGGED: &str = "subscription_lagged";
 
+// A session that may have missed a fact ends on the `subscription_lagged`
+// verdict, whether its own buffer overflowed or the realtime listener lost
+// signals; the client re-runs the reconnect protocol either way.
 fn until_first_lag(
     receiver: broadcast::Receiver<ClientEvent>,
 ) -> impl Stream<Item = Result<NotifierNotificationEvent>> {
     futures::stream::unfold(Some(BroadcastStream::new(receiver)), |open| async move {
         let mut deliveries = open?;
         match deliveries.next().await? {
-            Ok(event) => Some((Ok(into_union(event)), Some(deliveries))),
+            Ok(event) => match into_union(event) {
+                Some(event) => Some((Ok(event), Some(deliveries))),
+                None => {
+                    // The listener already logged the gap once, with the count.
+                    tracing::debug!(
+                        "realtime listener lost signals while this session was open, ending the stream on a lagged verdict"
+                    );
+                    Some((Err(signals_lost()), None))
+                }
+            },
             Err(BroadcastStreamRecvError::Lagged(lost_events)) => {
                 tracing::warn!(
                     lost_events,
@@ -242,8 +254,14 @@ fn lagged(lost_events: u64) -> EdgeError {
         .with_param("lost_events", lost_events.to_string())
 }
 
-fn into_union(event: ClientEvent) -> NotifierNotificationEvent {
-    match event {
+// How many signals the listener missed is unknowable, so this verdict carries
+// no `lost_events`; the reason code is what clients key on.
+fn signals_lost() -> EdgeError {
+    EdgeError::invalid_state().with_reason(SUBSCRIPTION_LAGGED)
+}
+
+fn into_union(event: ClientEvent) -> Option<NotifierNotificationEvent> {
+    Some(match event {
         ClientEvent::Added(notification) => {
             NotifierNotificationEvent::NotificationAdded(NotificationAdded {
                 notification: NotificationNode::from(notification.as_ref()),
@@ -260,7 +278,8 @@ fn into_union(event: ClientEvent) -> NotifierNotificationEvent {
                 ids: ids.into_iter().map(|id| ID(id.to_string())).collect(),
             })
         }
-    }
+        ClientEvent::SignalsLost => return None,
+    })
 }
 
 async fn scoped_tx<'a>(ctx: &Context<'a>) -> Result<sqlx::Transaction<'a, sqlx::Postgres>> {
@@ -359,6 +378,45 @@ mod tests {
             panic!("the lag must surface as a verdict the client can read");
         };
         assert_eq!(verdict.reason_code(), Some(SUBSCRIPTION_LAGGED));
+    }
+
+    #[tokio::test]
+    async fn lost_signals_end_the_stream_on_the_lagged_verdict_after_the_buffered_facts() {
+        let (sender, receiver) = broadcast::channel(8);
+        sender
+            .send(ClientEvent::Deleted { ids: Vec::new() })
+            .expect("the receiver is open");
+        sender
+            .send(ClientEvent::SignalsLost)
+            .expect("the receiver is open");
+        sender
+            .send(ClientEvent::Deleted { ids: Vec::new() })
+            .expect("the receiver is open");
+
+        let served: Vec<_> = until_first_lag(receiver).collect().await;
+
+        assert_eq!(
+            served.len(),
+            2,
+            "the fact before the gap is served, then the verdict, then nothing"
+        );
+        assert!(matches!(
+            served[0],
+            Ok(NotifierNotificationEvent::NotificationsDeleted(_))
+        ));
+        let Err(verdict) = &served[1] else {
+            panic!("the gap must surface as a verdict the client can read");
+        };
+        assert_eq!(verdict.code().as_str(), "INVALID_STATE");
+        assert_eq!(
+            verdict.reason_code(),
+            Some(SUBSCRIPTION_LAGGED),
+            "the client already re-reads on this reason, so a listener gap reuses it"
+        );
+        assert!(
+            verdict.params().get("lost_events").is_none(),
+            "the number of signals lost while the listener was down is unknown"
+        );
     }
 
     #[test]
