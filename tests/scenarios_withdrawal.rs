@@ -1390,3 +1390,96 @@ async fn s45_a_withdrawal_while_the_listener_is_away_is_told_or_the_session_is_c
     assert_eq!(listed(&ctx, m).await, Vec::<String>::new());
     assert_eq!(unread(&ctx, m).await, 0);
 }
+
+// Implied by the wire the offer declares — command_type
+// "notification.withdraw", schema version 1 — and by "every refused command
+// leaves a trace": a frame on the withdraw subject that announces another
+// command, or another version, is refused onto the ledger, and withdraws
+// nothing, now or later.
+#[tokio::test]
+#[serial_test::serial]
+async fn s46_a_withdraw_frame_of_the_wrong_type_or_version_is_refused_and_withdraws_nothing() {
+    let ctx = TestContext::setup().await;
+    let (m, p) = (Uuid::now_v7(), Uuid::now_v7());
+    let mut m_session = ctx.instance.subscribe(&make_passport(m)).await;
+    let mut p_session = ctx.instance.subscribe(&make_passport(p)).await;
+
+    // given: M holds a notification of a source event
+    let command = deliver(&[m], "survives_a_misaddressed_frame", json!({}));
+    ctx.stack.publish_deliver(&command).await;
+    expect_added(&mut m_session, "the delivery").await;
+    let delivered = notification_of(&ctx, command.source_event_id, m).await;
+
+    // when: two frames name that source event on the withdraw subject, one
+    // announcing another command type, one another schema version
+    let payload = json!({"source_event_id": command.source_event_id});
+    let (wrong_type, wrong_version) = (Uuid::now_v7(), Uuid::now_v7());
+    ctx.stack
+        .publish_envelope_on_withdraw_subject(
+            wrong_type,
+            "notification.deliver",
+            WITHDRAW_VERSION,
+            &payload,
+            Trace::fresh(),
+        )
+        .await;
+    ctx.stack
+        .publish_envelope_on_withdraw_subject(
+            wrong_version,
+            WITHDRAW_COMMAND_TYPE,
+            WITHDRAW_VERSION + 1,
+            &payload,
+            Trace::fresh(),
+        )
+        .await;
+
+    // then: both are on the ledger, refused for their envelope
+    assert!(
+        ctx.stack
+            .wait_until(RECOVERY_TIMEOUT, || async {
+                ctx.stack.dead_letters().await.len() == 2
+            })
+            .await,
+        "both misaddressed frames must be recorded; logs:\n{}",
+        ctx.instance.logs()
+    );
+    let ledger = ctx.stack.dead_letters().await;
+    for (command_id, what) in [
+        (wrong_type, "the wrong type"),
+        (wrong_version, "the wrong version"),
+    ] {
+        let recorded = ledger
+            .iter()
+            .find(|row| row.command_id == command_id)
+            .unwrap_or_else(|| panic!("{what} has its own ledger line: {ledger:?}"));
+        assert_eq!(recorded.reason, REASON_ENVELOPE_TYPE_REJECTED, "{what}");
+    }
+
+    // then: nothing was deleted, and nothing announced
+    expect_silence_up_to_a_fence(
+        &ctx,
+        &mut [(m, &mut m_session), (p, &mut p_session)],
+        "a misaddressed withdraw frame announces nothing",
+    )
+    .await;
+    assert_eq!(listed(&ctx, m).await, vec![delivered.id.to_string()]);
+    assert_eq!(unread(&ctx, m).await, 1);
+
+    // when: the source event is delivered later, to a recipient P as well
+    let later = DeliverNotification {
+        recipient_ids: vec![m, p],
+        ..command.clone()
+    };
+    ctx.stack.publish_deliver(&later).await;
+
+    // then: P gets it — the source event was never marked withdrawn
+    let p_added = expect_added(&mut p_session, "the later delivery to P").await;
+    let p_row = notification_of(&ctx, command.source_event_id, p).await;
+    assert_eq!(p_added, json!(p_row.id));
+    assert_eq!(listed(&ctx, p).await, vec![p_row.id.to_string()]);
+    assert_eq!(
+        listed(&ctx, m).await,
+        vec![delivered.id.to_string()],
+        "M's notification is the first one, untouched"
+    );
+}

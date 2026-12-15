@@ -119,6 +119,7 @@ pub const REASON_PAYLOAD_SHAPE_REJECTED: &str = "payload_shape_rejected";
 pub const REASON_NO_RECIPIENTS: &str = "no_recipients";
 pub const REASON_STORAGE_REJECTED: &str = "storage_rejected";
 pub const REASON_TEMPLATE_REJECTED: &str = "template_rejected";
+pub const REASON_ENVELOPE_TYPE_REJECTED: &str = "envelope_type_rejected";
 
 // The intake logs JetStream's own redelivery counter on both settlement paths a
 // scenario cares about: a held frame (transient failure) and an abandoned one.
@@ -364,10 +365,31 @@ impl TestStack {
         payload: &Value,
         trace: Trace,
     ) {
-        let envelope = IntegrationCommand::new(
+        self.publish_envelope_on_withdraw_subject(
             command_id,
             WITHDRAW_COMMAND_TYPE,
             WITHDRAW_VERSION,
+            payload,
+            trace,
+        )
+        .await;
+    }
+
+    // Any envelope on the withdraw coordinates, its command_type and version
+    // included — the frame a producer emits when it puts the wrong command, or
+    // the wrong version of it, on this subject.
+    pub async fn publish_envelope_on_withdraw_subject(
+        &self,
+        command_id: Uuid,
+        command_type: &str,
+        version: u8,
+        payload: &Value,
+        trace: Trace,
+    ) {
+        let envelope = IntegrationCommand::new(
+            command_id,
+            command_type,
+            version,
             Utc::now(),
             trace.metadata(),
             payload.clone(),
