@@ -1,10 +1,10 @@
 [package]
 name = "br-notifier-contract"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.94"
 license = "Apache-2.0"
-description = "Published language for svc-notifier — typed deliver command, fail-closed RelativeLink, typed integration-command coordinates"
+description = "Published language for svc-notifier — typed deliver and withdraw commands, fail-closed RelativeLink, typed integration-command coordinates"
 repository = "https://github.com/BotResources/svc-notifier"
 
 [dependencies]

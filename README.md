@@ -22,14 +22,17 @@
 Standalone notification service. Producers publish a typed deliver command on NATS
 JetStream; svc-notifier persists one notification per recipient in PostgreSQL under
 row-level security and serves recipients through a GraphQL subgraph — list and unread
-count, ack-only mutations, and a real-time subscription stream.
+count, ack-only mutations, and a real-time subscription stream. A producer withdraws
+the notifications of a source event, for every recipient, with a typed withdraw
+command on the same stream.
 
 ## Architecture
 
 ```
-producers ──integration.cmd.notifier.notification.deliver.v1──▶ NATS JetStream
+producers ──integration.cmd.notifier.notification.deliver.v1───▶ NATS JetStream
    (br-notifier-publisher / Fabric)                     │ (INTEGRATION_CMD)
-                                                        │ Fabric durable consumer
+          ──integration.cmd.notifier.notification.withdraw.v1──▶│
+                                                        │ two Fabric durable consumers
                                                         ▼
                                                   PostgreSQL (RLS)  ◀── the single
                                                         │               source of truth
@@ -45,13 +48,17 @@ recipients ◀──GraphQL: queries / mutations / subscription stream──┘
   (receiver `notifier`, aggregate `notification`, verb `deliver`, v1), which the
   Fabric renders to `integration.cmd.notifier.notification.deliver.v1` on the
   fixed `INTEGRATION_CMD` stream; nothing listens on the legacy `notify.deliver`
-  subject. The fixed stream is deployment-provisioned infrastructure — the
+  subject. A second durable binds the withdraw coordinates (verb `withdraw`, v1,
+  `integration.cmd.notifier.notification.withdraw.v1`) and deletes every
+  notification of the named source event (see "Withdrawal"). The fixed stream
+  is deployment-provisioned infrastructure — the
   service binds to it and **fails loud** if it is absent, never creating it. The
   **durable consumer is created-or-bound by the Fabric at boot** on the
   Fabric-owned config (explicit ack, `deliver_policy = All`, the rendered
   coordinate filter); two replicas naming the same durable converge.
 - **Truth (PostgreSQL)** — notifications live in one table, deduplicated by
   `(source_event_id, recipient_id)`, protected by forced row-level security.
+  Withdrawn source events live in a second one, `withdrawn_source_events`.
 - **Surface (GraphQL subgraph)** — recipient-facing, composed behind a gateway.
   Root fields are prefixed `notifier*`. The chart key `service.labels` (a map
   merged onto the Service's `metadata.labels`) defaults to
@@ -74,12 +81,18 @@ service crate.
 - Coordinates: `deliver_coords()` — receiver `notifier`, aggregate `notification`,
   verb `deliver`, v1. The Fabric renders them to
   `integration.cmd.notifier.notification.deliver.v1` on the `INTEGRATION_CMD`
-  stream. The contract crate is transport-agnostic: it owns the coordinates, not
-  a raw subject string, and pulls in no NATS client.
+  stream. `withdraw_coords()` — same receiver and aggregate, verb `withdraw`, v1 —
+  renders to `integration.cmd.notifier.notification.withdraw.v1`. The contract
+  crate is transport-agnostic: it owns the coordinates, not a raw subject string,
+  and pulls in no NATS client.
 - Command: `DeliverNotification { source_event_id, recipient_ids, template, payload,
   link: Option<RelativeLink> }`. Producers build the typed command and publish it
   via `br-notifier-publisher`'s `NotifierPublisher` over the Fabric (wrapped in the
-  standard `IntegrationCommand` envelope) — no hand-built subject, no `async_nats`.
+  standard `IntegrationCommand` envelope, command type `notification.deliver`) —
+  no hand-built subject, no `async_nats`.
+- Command: `WithdrawNotification { source_event_id }`, published by
+  `NotifierPublisher::withdraw` in the same envelope with command type
+  `notification.withdraw`, schema version 1.
 - `RelativeLink` is a fail-closed newtype: a same-domain relative URL, i.e. a path
   rooted at `/` (query and fragment allowed). It rejects absolute URLs and schemes
   (`https:`, `javascript:`, …), scheme-relative `//host`, backslashes, whitespace,
@@ -101,6 +114,12 @@ contract crate; on the bus it travels as the `payload` of the standard
 ```
 
 `link` is optional and omitted from the wire when absent.
+
+`WithdrawNotification` payload wire format (pinned the same way):
+
+```json
+{ "source_event_id": "0196a000-0000-7000-8000-000000000001" }
+```
 
 ### Intake semantics (the receiver's promises)
 
@@ -184,7 +203,9 @@ contract crate; on the bus it travels as the `payload` of the standard
   `recipient_ids` list (an abandonment drops every recipient at once, so every one
   of them is named), the command payload, the SQLSTATE when the database
   supplied one, the producer's `correlation_id` / `causation_id`, the envelope's
-  `actor_kind` / `actor_id` (who issued it) and a timestamp —
+  `actor_kind` / `actor_id` (who issued it), the `command_type` it was consumed
+  as (`notification.deliver` or `notification.withdraw`, from the coordinates
+  the frame arrived on, not from the producer's envelope) and a timestamp —
   **before** the frame is terminated. A refused payload may carry no readable
   `source_event_id`; the column is nullable for exactly that case, and the stored
   payload keeps the trace faithful regardless. The ledger
@@ -287,6 +308,46 @@ contract crate; on the bus it travels as the `payload` of the standard
   dead — the stream or durable is gone, or the intake task panicked or was
   cancelled — and it never comes up at boot until the consumer is bound.
 
+### Withdrawal (the receiver's promises)
+
+- **Everywhere.** A withdraw command deletes every notification of its
+  `source_event_id`, for every recipient, read or unread — one set-based
+  `DELETE … WHERE source_event_id = $1` — and nothing of them is left in storage.
+  Each affected recipient's open sessions receive one `NotificationsDeleted`
+  event carrying the deleted id, in real time, through the same `pg_notify` path
+  as a recipient's own deletion (see "Realtime architecture"). Nobody else is
+  told anything. The GraphQL surface is unchanged.
+- **Final.** The withdrawal is recorded in `withdrawn_source_events` in the same
+  transaction. A deliver command for that source event that arrives later — late,
+  redelivered or replayed — creates nothing and announces nothing; it is acked,
+  not dead-lettered, since it is a valid command about a fact that was withdrawn.
+  Rows of that table are never purged.
+- **Idempotent.** Withdrawing a source event again, or one that was never
+  delivered, is accepted (acked) and announces nothing to anyone. The table keeps
+  the first withdrawal's `command_id`, `correlation_id` and issuing actor; it
+  holds no recipient and no producer payload.
+- **No ownership check.** Any producer may withdraw any source event.
+- **Deliver and withdraw of one source event never leave a notification
+  behind, in either order, on one replica or several.** Under `READ COMMITTED`
+  neither the dedup constraint nor a `NOT EXISTS` check closes the race: a
+  withdraw whose `DELETE` runs while a deliver's `INSERT` is still uncommitted
+  does not see those rows, and that deliver checked for a withdrawal before the
+  withdrawal committed, so both would commit and the notification would survive.
+  Both paths therefore take a transaction-scoped advisory lock keyed on the
+  source event (`pg_advisory_xact_lock`) as their first statement; the second
+  one waits for the first to end, then sees what it committed. The lock is
+  released by the commit or rollback itself, and each transaction takes exactly
+  one, so it cannot deadlock. A wait longer than the ingest pool's
+  `statement_timeout` (3s) fails the statement as transient: the command is
+  NAKed and retried.
+- **Failures are handled like the deliver command's.** A storage failure NAKs the
+  withdraw for redelivery without a budget, so an outage delays a withdrawal and
+  never loses it. A payload the contract does not describe (no readable
+  `source_event_id`) is recorded in `dead_letters` as `payload_shape_rejected`
+  with an empty `recipient_ids`, then terminated. An unreadable envelope is held.
+  The same metrics count both commands; the ledger's `command_type` column
+  (`notification.deliver` / `notification.withdraw`) says which one was refused.
+
 `template` is a routing/rendering key and `payload` is producer data. The service
 validates neither against an allowed list or schema today (see "Open questions");
 consumers must treat both as untrusted data (see "Security notes").
@@ -345,7 +406,9 @@ into its snapshot instead of refetching.
 
   Every state change reaches the stream of every session of the affected recipient:
   a single mark-as-read is a `NotificationsRead` with one id; `markAllAsRead` emits
-  exactly one bulk event carrying all affected ids; deletes likewise. The
+  exactly one bulk event carrying all affected ids; deletes likewise. A
+  producer's withdrawal reaches each affected recipient as a
+  `NotificationsDeleted`, exactly like that recipient's own deletion. The
   subscription payload exposes the same data as the underlying event — a field
   dropped between the event and the subscription is a bug.
 
@@ -398,8 +461,9 @@ release. Frontends must implement this protocol, not treat reconnection as an er
 PostgreSQL is the single source of truth; the subscription stream is **fed by PG
 `LISTEN/NOTIFY`**, never by an in-process broadcast from the writer:
 
-- Every write path (NATS intake, mutations) emits `pg_notify` **in the same
-  transaction** as the write. The signal therefore fires on commit only — uncommitted
+- Every write path (NATS intake — deliver and withdraw — and mutations) emits
+  `pg_notify` **in the same transaction** as the write. The signal therefore
+  fires on commit only — uncommitted
   or rolled-back state can never be pushed — and carries event type, recipient,
   ids, and the `read_at` timestamp on a read fact (small, far under the NOTIFY
   payload limit). The read fact carries `read_at` directly so the listener never
@@ -516,7 +580,10 @@ PostgreSQL is the single source of truth; the subscription stream is **fed by PG
     re-read to the signal's recipient, so it reads exactly the rows that recipient
     could read — no role bypasses RLS at runtime.
   - `svc_notifier_ingest` — the NATS consumer (a system component, not a user);
-    INSERT plus the SELECT needed for `RETURNING`, no user-scoped read path. It is
+    INSERT plus the SELECT needed for `RETURNING`, no user-scoped read path; and,
+    since 1.1, DELETE on `notifications` (a withdrawal removes the source event's
+    rows for every recipient) and SELECT, INSERT on `withdrawn_source_events`
+    (migration `0005`) — no UPDATE anywhere, and no DELETE on the withdrawals. It is
     also the only runtime role that may write `dead_letters` — and, since the
     retention pass runs in the service, the only one that may `DELETE` from it
     (migration `0002`); the owner role is never handed a runtime path. That table
@@ -561,12 +628,16 @@ PostgreSQL is the single source of truth; the subscription stream is **fed by PG
 ```
 deliver command ──▶ Unread ──▶ Read        (idempotent, irreversible — no unread)
                       │          │
-                      └──────────┴──▶ Deleted   (hard delete, row removed)
+                      └──────────┴──▶ Deleted   (hard delete, row removed:
+                                                 by the recipient, or by a
+                                                 producer's withdraw command)
 ```
 
 Notifications are created by the intake only — no GraphQL mutation creates one.
 `Unread → Read` is recipient-driven and idempotent; there is no read→unread
-transition. Delete is hard today (see "Open questions").
+transition. Delete is hard today (see "Open questions"). A notification lives until
+its recipient deletes it or a producer withdraws its source event; there is no
+expiry.
 
 **No affordances, by design.** The lifecycle above has no interesting preconditions:
 every action is always available on a notification the caller can see. The service
@@ -654,6 +725,12 @@ harness-only and is never handed to the service.
   `s23` a shape the contract does not describe, `s24` a command naming nobody, and
   `s21b` a refused payload held — never terminated — while the ledger is
   unwritable. The ledger row each produces is the assertion.
+- **Withdrawal, unit level.** The pure parts of the withdrawal are tested where
+  they live: the per-recipient `NotificationsDeleted` signals and their chunking
+  (`notification::tests`), the advisory-lock key (`withdrawal::tests`), and the
+  withdraw payload validation and ledger `command_type` (`intake::tests`). The
+  concurrency protocol itself needs real PostgreSQL and two concurrent
+  transactions; no unit test covers it.
 - The suite runs against real Postgres and real NATS JetStream — no infra
   mocks. The outage scenarios additionally need the `docker` CLI (they pause
   the Postgres container). Bring the harness up first:
@@ -684,8 +761,9 @@ Three independently versioned crates:
   dependency. A change here is a contract change and follows semver strictly.
   Released as the `br-notifier-contract/v{version}` tag.
 - `br-notifier-publisher` — the producer-side kit (`crates/br-notifier-publisher`)
-  that wraps a typed `DeliverNotification` in the integration-command envelope and
-  publishes it over the Fabric. Consumed by producers as a git dependency.
+  that wraps a typed `DeliverNotification` or `WithdrawNotification` in the
+  integration-command envelope and publishes it over the Fabric. Consumed by
+  producers as a git dependency.
   Released as the `br-notifier-publisher/v{version}` tag.
 
 Release flow — image-first, tag-after, per crate:
@@ -759,10 +837,22 @@ lint), `--local-image`, `--dry-run` — see the script header.
 All NATS access goes through `br-util-nats-fabric` — the service holds no
 `async_nats` handle, builds no subject string, and names no stream. The fixed
 `INTEGRATION_CMD` stream is deployment-provisioned; the service binds it
-fail-loud and never creates it. The durable consumer (named `svc-notifier`) is
+fail-loud and never creates it. The two durable consumers — `svc-notifier` on the
+deliver coordinates, `svc-notifier-withdraw` on the withdraw coordinates — are
 **created-or-bound by the Fabric** at boot on the Fabric-owned config — this is
 sanctioned (a durable carries the service's processing semantics, not infra),
 and two replicas naming the same durable converge.
+
+The deliver durable keeps the name, filter and acknowledgement floor it had in
+1.0, so the upgrade to 1.1 neither loses nor replays a deliver command. The
+withdraw command has its own durable rather than a widened `svc-notifier`: the
+Fabric binds a command durable on exactly one coordinate filter, and a 1.0
+replica bound to a widened durable during a rollout would refuse withdraw frames
+as `payload_shape_rejected` and terminate them. Created with `deliver_policy =
+All`, the withdraw durable also processes withdrawals published before the first
+1.1 replica started, within the stream's retention. One loop serves both
+durables, settling each frame before the next and picking between them without
+bias, so neither command can starve the other.
 
 The bind **gates readiness**: it happens *before* `/readyz` is set ready. If the
 fixed stream is absent the bind errors, the process exits non-zero, and the

@@ -7,6 +7,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## 1.1.0 - 2026-12-15
+
+Lockstep: image `ghcr.io/botresources/br-svc-notifier:1.1.0` and chart
+`oci://ghcr.io/botresources/charts/br-svc-notifier:1.1.0`
+(`appVersion: "1.1.0"`). Minor release: a producer can withdraw the
+notifications of a source event. `deliver.v1` does not change in any way.
+
+### Added
+
+- **Withdraw command** on `integration.cmd.notifier.notification.withdraw.v1`
+  (stream `INTEGRATION_CMD`, standard `IntegrationCommand` envelope, command
+  type `notification.withdraw`, schema version 1, payload
+  `WithdrawNotification { source_event_id }`). It deletes every notification
+  of that source event, for every recipient, read or unread. Each affected
+  recipient's open sessions receive a `NotificationsDeleted` in real time, the
+  same event a recipient's own deletion produces; nobody else is told. The
+  GraphQL surface is unchanged.
+- **A withdrawn source event stays withdrawn.** The withdrawal is recorded in
+  the new `withdrawn_source_events` table in the deleting transaction; a
+  deliver command for that source event that arrives later (late or replayed)
+  creates nothing, announces nothing and is acked. Withdrawing again, or
+  withdrawing a source event never delivered, is accepted and announces
+  nothing. Any producer may withdraw; there is no ownership check. A
+  notification now lives until its recipient deletes it or a producer
+  withdraws it; there is no expiry.
+- **Deliver and withdraw of one source event are serialized** by a
+  transaction-scoped advisory lock keyed on the source event, taken first by
+  both paths, so neither order and no number of replicas can leave a
+  notification behind (`READ COMMITTED` alone cannot: a withdraw does not see
+  a concurrent deliver's uncommitted rows).
+- **A second durable consumer, `svc-notifier-withdraw`**, on the withdraw
+  coordinates. The deliver durable `svc-notifier` keeps its name, filter and
+  acknowledgement floor, so the upgrade neither loses nor replays a deliver
+  command. One intake loop serves both durables without bias and reuses the
+  deliver outcome handling for the withdraw command: NAK without a budget on a
+  transient storage failure (an outage delays a withdrawal, never loses it),
+  dead letter then `term` for a payload the contract does not describe
+  (`payload_shape_rejected`), hold for an unreadable envelope, the same
+  metrics.
+- Migration `0005_withdrawn_source_events`: the table (forced RLS, one
+  `svc_notifier_ingest` policy), `SELECT, INSERT` on it and `DELETE` on
+  `notifications` for `svc_notifier_ingest`. Nothing else is granted.
+- Migration `0006_dead_letter_command_type`: `dead_letters.command_type`
+  (`notification.deliver` / `notification.withdraw`), taken from the
+  coordinates the frame was consumed on. Existing rows, and rows written by a
+  1.0 replica during a rollout, default to `notification.deliver`.
+- Depends on `br-notifier-contract` 0.6.0 and `br-notifier-publisher` 0.5.0.
+
+### Changed
+
+- The intake's dead-letter log lines say "permanently invalid command"
+  instead of "permanently invalid deliver command", and every intake log line
+  on a failure carries `command_type`. The markers operators grep for
+  ("recorded as a dead letter and terminated", "already on the ledger",
+  "dead-letter ledger unavailable", "storage write failing, commands held for
+  redelivery") are unchanged.
+- The HELP text of `notifier_intake_dead_letters_total` and
+  `notifier_intake_transient_failures_total` names both commands. No metric
+  name or label changes.
+- Chart: `NOTES.txt` names the two current command subjects instead of the
+  pre-v1 deliver subject. Templates and values are otherwise unchanged.
+
 ## 1.0.8 - 2026-12-09
 
 Lockstep: image `ghcr.io/botresources/br-svc-notifier:1.0.8` and chart

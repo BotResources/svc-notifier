@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use br_core_events::Actor;
-use br_notifier_contract::{DeliverNotification, RelativeLink, deliver_coords};
+use br_notifier_contract::{
+    DeliverNotification, RelativeLink, WithdrawNotification, deliver_coords, withdraw_coords,
+};
 use br_util_axum_readiness::ReadinessHandle;
 use br_util_nats_fabric::{
     CommandConsumer, Delivered, Fabric, FabricError, IntegrationCommand, MessageOutcome,
@@ -14,8 +16,18 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::notification::insert_notifications;
+use crate::withdrawal::{DeliveryGate, gate_delivery, withdraw};
 
-const DURABLE_NAME: &str = "svc-notifier";
+// The deliver durable keeps the name, filter and ack floor it had in 1.0, so an
+// upgrade neither loses nor replays a deliver command. The withdraw command
+// gets a durable of its own instead of widening that one: the fabric binds a
+// command durable on exactly one coordinate filter, and during a rollout a
+// 1.0 replica bound to a widened durable would rewrite its filter and refuse
+// withdraw frames as payload_shape_rejected, terminating them. Created with
+// deliver_policy All, the new durable also picks up the withdrawals published
+// before the first 1.1 replica booted, within the stream's retention.
+const DELIVER_DURABLE: &str = "svc-notifier";
+const WITHDRAW_DURABLE: &str = "svc-notifier-withdraw";
 const NAK_DELAY: Duration = Duration::from_secs(1);
 // A frame whose envelope cannot be read is held forever, so its redelivery delay
 // is pure cost: nothing about it changes between two attempts. It gets its own,
@@ -37,6 +49,21 @@ const LEDGER_FAILURES_TOTAL: &str = "notifier_intake_ledger_failures_total";
 const PURGE_PASSES_TOTAL: &str = "notifier_intake_dead_letter_purge_passes_total";
 const DEAD_LETTERS_PURGED_TOTAL: &str = "notifier_intake_dead_letters_purged_total";
 const PURGE_FAILURES_TOTAL: &str = "notifier_intake_dead_letter_purge_failures_total";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandKind {
+    Deliver,
+    Withdraw,
+}
+
+impl CommandKind {
+    const fn command_type(self) -> &'static str {
+        match self {
+            Self::Deliver => "notification.deliver",
+            Self::Withdraw => "notification.withdraw",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FailureClass {
@@ -73,12 +100,12 @@ impl DeadLetterReason {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Trace {
-    command_id: Uuid,
-    correlation_id: Uuid,
-    causation_id: Option<Uuid>,
-    actor_kind: &'static str,
-    actor_id: Uuid,
+pub(crate) struct Trace {
+    pub(crate) command_id: Uuid,
+    pub(crate) correlation_id: Uuid,
+    pub(crate) causation_id: Option<Uuid>,
+    pub(crate) actor_kind: &'static str,
+    pub(crate) actor_id: Uuid,
 }
 
 const fn actor_kind(actor: &Actor) -> &'static str {
@@ -94,15 +121,20 @@ struct Rejection {
     detail: String,
 }
 
-struct Abandoned<'a> {
+struct Received<'a> {
+    kind: CommandKind,
     trace: Trace,
+    command: &'a Value,
+    delivered_count: Option<i64>,
+}
+
+struct Abandoned<'a> {
+    received: &'a Received<'a>,
     reason: DeadLetterReason,
     detail: String,
     sqlstate: Option<&'a str>,
     source_event_id: Option<Uuid>,
     recipient_ids: &'a [Uuid],
-    command: &'a Value,
-    delivered_count: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -115,23 +147,54 @@ struct RawDeliver {
     link: Option<String>,
 }
 
-pub async fn bind(fabric: &Fabric) -> Result<CommandConsumer<Value>, IntakeError> {
+pub struct Intake {
+    deliver: CommandConsumer<Value>,
+    withdraw: CommandConsumer<Value>,
+}
+
+type NextDelivery = (
+    CommandKind,
+    Result<Option<Delivered<IntegrationCommand<Value>>>, FabricError>,
+);
+
+impl Intake {
+    // Both recv futures only poll their pull stream's `next`, so the one that
+    // loses the race is dropped without losing a message. The select is
+    // unbiased so a backlog on one command cannot starve the other.
+    async fn recv(&mut self) -> NextDelivery {
+        tokio::select! {
+            received = self.deliver.recv() => (CommandKind::Deliver, received),
+            received = self.withdraw.recv() => (CommandKind::Withdraw, received),
+        }
+    }
+
+    async fn drain(self) {
+        self.deliver.drain().await;
+        self.withdraw.drain().await;
+    }
+}
+
+pub async fn bind(fabric: &Fabric) -> Result<Intake, IntakeError> {
     describe_intake_metrics();
-    let consumer = fabric
-        .ensure_command_consumer::<Value>(&deliver_coords(), DURABLE_NAME)
+    let deliver = fabric
+        .ensure_command_consumer::<Value>(&deliver_coords(), DELIVER_DURABLE)
         .await?;
-    tracing::info!(durable = DURABLE_NAME, "intake consumer bound");
-    Ok(consumer)
+    tracing::info!(durable = DELIVER_DURABLE, "deliver intake consumer bound");
+    let withdraw = fabric
+        .ensure_command_consumer::<Value>(&withdraw_coords(), WITHDRAW_DURABLE)
+        .await?;
+    tracing::info!(durable = WITHDRAW_DURABLE, "withdraw intake consumer bound");
+    Ok(Intake { deliver, withdraw })
 }
 
 fn describe_intake_metrics() {
     describe_counter!(
         DEAD_LETTERS_TOTAL,
-        "Delivery commands abandoned on the dead-letter ledger and terminated, by stable reason code"
+        "Deliver and withdraw commands abandoned on the dead-letter ledger and terminated, by stable reason code"
     );
     describe_counter!(
         TRANSIENT_FAILURES_TOTAL,
-        "Deliveries held on the stream after a storage failure a retry could clear"
+        "Deliver and withdraw commands held on the stream after a storage failure a retry could clear"
     );
     describe_gauge!(
         CONSECUTIVE_TRANSIENT_FAILURES,
@@ -165,7 +228,7 @@ fn describe_intake_metrics() {
 }
 
 pub async fn consume(
-    mut consumer: CommandConsumer<Value>,
+    mut intake: Intake,
     ingest_pool: PgPool,
     readiness: ReadinessHandle,
     shutdown_tx: watch::Sender<bool>,
@@ -177,19 +240,20 @@ pub async fn consume(
         tokio::select! {
             biased;
             _ = shutdown.changed() => break,
-            received = consumer.recv() => match received {
+            (kind, received) = intake.recv() => match received {
                 Ok(Some(delivered)) => {
                     consecutive_errors = 0;
-                    let verdict = handle(&ingest_pool, delivered).await;
+                    let verdict = handle(&ingest_pool, kind, delivered).await;
                     transient_streak = observe(verdict, transient_streak);
                 }
                 Ok(None) => {
+                    tracing::error!(command_type = kind.command_type(), "intake stream closed");
                     fail_loud(&readiness, &shutdown_tx, "intake stream closed (durable or stream gone)");
                     break;
                 }
                 Err(error) => {
                     consecutive_errors += 1;
-                    tracing::warn!(%error, consecutive_errors, "intake recv error");
+                    tracing::warn!(%error, consecutive_errors, command_type = kind.command_type(), "intake recv error");
                     if consecutive_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
                         fail_loud(&readiness, &shutdown_tx, "intake recv errors past the budget");
                         break;
@@ -198,7 +262,7 @@ pub async fn consume(
             },
         }
     }
-    consumer.drain().await;
+    intake.drain().await;
 }
 
 fn fail_loud(readiness: &ReadinessHandle, shutdown_tx: &watch::Sender<bool>, reason: &str) {
@@ -224,7 +288,11 @@ fn observe(verdict: Verdict, streak: u64) -> u64 {
     streak
 }
 
-async fn handle(pool: &PgPool, delivered: Delivered<IntegrationCommand<Value>>) -> Verdict {
+async fn handle(
+    pool: &PgPool,
+    kind: CommandKind,
+    delivered: Delivered<IntegrationCommand<Value>>,
+) -> Verdict {
     let (payload, trace) = match delivered.payload() {
         Ok(envelope) => (
             envelope.payload.clone(),
@@ -249,38 +317,15 @@ async fn handle(pool: &PgPool, delivered: Delivered<IntegrationCommand<Value>>) 
         }
     };
 
-    let delivered_count = delivered.delivered_count();
-    let failure = match validate(&payload) {
-        Err(rejection) => {
-            let recipient_ids = traced_recipient_ids(&payload);
-            let abandoned = Abandoned {
-                trace,
-                reason: rejection.reason,
-                detail: rejection.detail,
-                sqlstate: None,
-                source_event_id: traced_source_event_id(&payload),
-                recipient_ids: &recipient_ids,
-                command: &payload,
-                delivered_count,
-            };
-            Some(abandon(pool, &abandoned).await)
-        }
-        Ok(command) => match fan_out(pool, &command).await {
-            Ok(written) => {
-                tracing::info!(
-                    source_event_id = %command.source_event_id,
-                    command_id = %trace.command_id,
-                    correlation_id = %trace.correlation_id,
-                    recipients = command.recipient_ids.len(),
-                    written,
-                    "deliver command fanned out"
-                );
-                None
-            }
-            Err(error) => {
-                Some(triage(pool, &command, &payload, trace, delivered_count, &error).await)
-            }
-        },
+    let received = Received {
+        kind,
+        trace,
+        command: &payload,
+        delivered_count: delivered.delivered_count(),
+    };
+    let failure = match kind {
+        CommandKind::Deliver => handle_deliver(pool, &received).await,
+        CommandKind::Withdraw => handle_withdraw(pool, &received).await,
     };
 
     apply(delivered, outcome_for(failure)).await;
@@ -288,6 +333,99 @@ async fn handle(pool: &PgPool, delivered: Delivered<IntegrationCommand<Value>>) 
         None => Verdict::Written,
         Some(class) => Verdict::Failed(class),
     }
+}
+
+async fn handle_deliver(pool: &PgPool, received: &Received<'_>) -> Option<FailureClass> {
+    let command = match validate(received.command) {
+        Ok(command) => command,
+        Err(rejection) => {
+            let recipient_ids = traced_recipient_ids(received.command);
+            let abandoned = Abandoned {
+                received,
+                reason: rejection.reason,
+                detail: rejection.detail,
+                sqlstate: None,
+                source_event_id: traced_source_event_id(received.command),
+                recipient_ids: &recipient_ids,
+            };
+            return Some(abandon(pool, &abandoned).await);
+        }
+    };
+    let trace = received.trace;
+    match fan_out(pool, &command).await {
+        Ok(FanOut::Written(written)) => {
+            tracing::info!(
+                source_event_id = %command.source_event_id,
+                command_id = %trace.command_id,
+                correlation_id = %trace.correlation_id,
+                recipients = command.recipient_ids.len(),
+                written,
+                "deliver command fanned out"
+            );
+            None
+        }
+        Ok(FanOut::SourceEventWithdrawn) => {
+            tracing::info!(
+                source_event_id = %command.source_event_id,
+                command_id = %trace.command_id,
+                correlation_id = %trace.correlation_id,
+                recipients = command.recipient_ids.len(),
+                "deliver command for a withdrawn source event, nothing created"
+            );
+            None
+        }
+        Err(error) => Some(
+            triage(
+                pool,
+                received,
+                Some(command.source_event_id),
+                &command.recipient_ids,
+                &error,
+            )
+            .await,
+        ),
+    }
+}
+
+async fn handle_withdraw(pool: &PgPool, received: &Received<'_>) -> Option<FailureClass> {
+    let command = match validate_withdraw(received.command) {
+        Ok(command) => command,
+        Err(rejection) => {
+            let abandoned = Abandoned {
+                received,
+                reason: rejection.reason,
+                detail: rejection.detail,
+                sqlstate: None,
+                source_event_id: traced_source_event_id(received.command),
+                recipient_ids: &[],
+            };
+            return Some(abandon(pool, &abandoned).await);
+        }
+    };
+    let trace = received.trace;
+    match withdraw(pool, command.source_event_id, &trace).await {
+        Ok(withdrawal) => {
+            tracing::info!(
+                source_event_id = %command.source_event_id,
+                command_id = %trace.command_id,
+                correlation_id = %trace.correlation_id,
+                first_withdrawal = withdrawal.first_withdrawal,
+                deleted = withdrawal.deleted,
+                "withdraw command applied"
+            );
+            None
+        }
+        Err(error) => {
+            Some(triage(pool, received, Some(command.source_event_id), &[], &error).await)
+        }
+    }
+}
+
+fn validate_withdraw(payload: &Value) -> Result<WithdrawNotification, Rejection> {
+    serde_json::from_value(payload.clone()).map_err(|error| Rejection {
+        reason: DeadLetterReason::PayloadShapeRejected,
+        detail: error.to_string(),
+    })
 }
 
 fn validate(payload: &Value) -> Result<DeliverNotification, Rejection> {
@@ -354,10 +492,9 @@ fn traced_recipient_ids(payload: &Value) -> Vec<Uuid> {
 
 async fn triage(
     pool: &PgPool,
-    command: &DeliverNotification,
-    payload: &Value,
-    trace: Trace,
-    delivered_count: Option<i64>,
+    received: &Received<'_>,
+    source_event_id: Option<Uuid>,
+    recipient_ids: &[Uuid],
     error: &sqlx::Error,
 ) -> FailureClass {
     let sqlstate = sqlstate_of(error);
@@ -365,10 +502,11 @@ async fn triage(
         FailureClass::Transient => {
             tracing::error!(
                 %error,
-                source_event_id = %command.source_event_id,
-                command_id = %trace.command_id,
-                correlation_id = %trace.correlation_id,
-                ?delivered_count,
+                command_type = received.kind.command_type(),
+                source_event_id = ?source_event_id,
+                command_id = %received.trace.command_id,
+                correlation_id = %received.trace.correlation_id,
+                delivered_count = ?received.delivered_count,
                 ?sqlstate,
                 "storage write failing, commands held for redelivery"
             );
@@ -376,14 +514,12 @@ async fn triage(
         }
         FailureClass::Poison => {
             let abandoned = Abandoned {
-                trace,
+                received,
                 reason: DeadLetterReason::StorageRejected,
                 detail: error.to_string(),
                 sqlstate: sqlstate.as_deref(),
-                source_event_id: Some(command.source_event_id),
-                recipient_ids: &command.recipient_ids,
-                command: payload,
-                delivered_count,
+                source_event_id,
+                recipient_ids,
             };
             abandon(pool, &abandoned).await
         }
@@ -391,33 +527,36 @@ async fn triage(
 }
 
 async fn abandon(pool: &PgPool, abandoned: &Abandoned<'_>) -> FailureClass {
+    let received = abandoned.received;
     match record_dead_letter(pool, abandoned).await {
         Ok(Some(dead_letter_id)) => {
             counter!(DEAD_LETTERS_TOTAL, "reason" => abandoned.reason.as_str()).increment(1);
             tracing::error!(
+                command_type = received.kind.command_type(),
                 reason = abandoned.reason.as_str(),
                 detail = abandoned.detail,
                 source_event_id = ?abandoned.source_event_id,
-                command_id = %abandoned.trace.command_id,
-                correlation_id = %abandoned.trace.correlation_id,
+                command_id = %received.trace.command_id,
+                correlation_id = %received.trace.correlation_id,
                 recipients = abandoned.recipient_ids.len(),
-                delivered_count = ?abandoned.delivered_count,
+                delivered_count = ?received.delivered_count,
                 sqlstate = ?abandoned.sqlstate,
                 %dead_letter_id,
-                "permanently invalid deliver command, recorded as a dead letter and terminated"
+                "permanently invalid command, recorded as a dead letter and terminated"
             );
             FailureClass::Poison
         }
         Ok(None) => {
             tracing::error!(
+                command_type = received.kind.command_type(),
                 reason = abandoned.reason.as_str(),
                 detail = abandoned.detail,
                 source_event_id = ?abandoned.source_event_id,
-                command_id = %abandoned.trace.command_id,
-                correlation_id = %abandoned.trace.correlation_id,
-                delivered_count = ?abandoned.delivered_count,
+                command_id = %received.trace.command_id,
+                correlation_id = %received.trace.correlation_id,
+                delivered_count = ?received.delivered_count,
                 sqlstate = ?abandoned.sqlstate,
-                "permanently invalid deliver command already on the ledger, terminating the redelivered frame"
+                "permanently invalid command already on the ledger, terminating the redelivered frame"
             );
             FailureClass::Poison
         }
@@ -425,11 +564,12 @@ async fn abandon(pool: &PgPool, abandoned: &Abandoned<'_>) -> FailureClass {
             counter!(LEDGER_FAILURES_TOTAL).increment(1);
             tracing::error!(
                 %ledger_error,
+                command_type = received.kind.command_type(),
                 reason = abandoned.reason.as_str(),
                 detail = abandoned.detail,
                 source_event_id = ?abandoned.source_event_id,
-                command_id = %abandoned.trace.command_id,
-                correlation_id = %abandoned.trace.correlation_id,
+                command_id = %received.trace.command_id,
+                correlation_id = %received.trace.correlation_id,
                 sqlstate = ?abandoned.sqlstate,
                 "dead-letter ledger unavailable, holding the command on the stream rather than dropping it untraced"
             );
@@ -442,27 +582,30 @@ async fn record_dead_letter(
     pool: &PgPool,
     abandoned: &Abandoned<'_>,
 ) -> Result<Option<Uuid>, sqlx::Error> {
+    let received = abandoned.received;
+    let trace = received.trace;
     let id = Uuid::now_v7();
-    let raw = serde_json::to_vec(abandoned.command).expect("a decoded payload re-serializes");
+    let raw = serde_json::to_vec(received.command).expect("a decoded payload re-serializes");
     let recorded = sqlx::query(
         "INSERT INTO dead_letters
-             (id, command_id, source_event_id, recipient_ids, command, reason, sqlstate,
-              correlation_id, causation_id, actor_kind, actor_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             (id, command_id, command_type, source_event_id, recipient_ids, command, reason,
+              sqlstate, correlation_id, causation_id, actor_kind, actor_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
          ON CONFLICT (command_id) DO NOTHING
          RETURNING id",
     )
     .bind(id)
-    .bind(abandoned.trace.command_id)
+    .bind(trace.command_id)
+    .bind(received.kind.command_type())
     .bind(abandoned.source_event_id)
     .bind(abandoned.recipient_ids)
     .bind(raw)
     .bind(abandoned.reason.as_str())
     .bind(abandoned.sqlstate)
-    .bind(abandoned.trace.correlation_id)
-    .bind(abandoned.trace.causation_id)
-    .bind(abandoned.trace.actor_kind)
-    .bind(abandoned.trace.actor_id)
+    .bind(trace.correlation_id)
+    .bind(trace.causation_id)
+    .bind(trace.actor_kind)
+    .bind(trace.actor_id)
     .fetch_optional(pool)
     .await?
     .map(|row| row.get("id"));
@@ -551,8 +694,18 @@ fn classify_sqlstate(sqlstate: Option<&str>) -> FailureClass {
     }
 }
 
-async fn fan_out(pool: &PgPool, command: &DeliverNotification) -> Result<usize, sqlx::Error> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FanOut {
+    Written(usize),
+    SourceEventWithdrawn,
+}
+
+async fn fan_out(pool: &PgPool, command: &DeliverNotification) -> Result<FanOut, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    if gate_delivery(&mut tx, command.source_event_id).await? == DeliveryGate::Withdrawn {
+        tx.rollback().await?;
+        return Ok(FanOut::SourceEventWithdrawn);
+    }
     let written = insert_notifications(
         &mut tx,
         command.source_event_id,
@@ -563,7 +716,7 @@ async fn fan_out(pool: &PgPool, command: &DeliverNotification) -> Result<usize, 
     )
     .await?;
     tx.commit().await?;
-    Ok(written)
+    Ok(FanOut::Written(written))
 }
 
 async fn apply(delivered: Delivered<IntegrationCommand<Value>>, outcome: MessageOutcome) {
@@ -752,6 +905,66 @@ mod tests {
         });
         let rejection = validate(&empty).expect_err("a producer bug, not a no-op");
         assert_eq!(rejection.reason, DeadLetterReason::NoRecipients);
+    }
+
+    #[test]
+    fn a_valid_withdraw_names_its_source_event() {
+        let command = validate_withdraw(&json!({
+            "source_event_id": "0196a000-0000-7000-8000-000000000001",
+        }))
+        .expect("the frame is valid");
+        assert_eq!(
+            command.source_event_id.to_string(),
+            "0196a000-0000-7000-8000-000000000001"
+        );
+    }
+
+    #[test]
+    fn a_withdraw_the_contract_does_not_describe_is_a_traceable_rejection() {
+        for shape in [
+            json!({}),
+            json!({"source_event_id": "not-a-uuid"}),
+            json!({"source_event_id": null}),
+            json!({"source_event_id": 7}),
+            json!("a bare string"),
+        ] {
+            let rejection = validate_withdraw(&shape)
+                .err()
+                .unwrap_or_else(|| panic!("{shape} must be refused"));
+            assert_eq!(rejection.reason, DeadLetterReason::PayloadShapeRejected);
+        }
+    }
+
+    #[test]
+    fn a_refused_withdraw_still_yields_its_source_event_for_the_ledger() {
+        let refused =
+            json!({"source_event_id": "0196a000-0000-7000-8000-000000000001", "extra": 1});
+        assert_eq!(
+            traced_source_event_id(&refused).map(|id| id.to_string()),
+            Some("0196a000-0000-7000-8000-000000000001".to_owned())
+        );
+        assert!(traced_recipient_ids(&refused).is_empty());
+    }
+
+    #[test]
+    fn the_ledger_names_each_command_by_its_contract_command_type() {
+        assert_eq!(
+            CommandKind::Deliver.command_type(),
+            br_notifier_contract::deliver_command_type()
+        );
+        assert_eq!(
+            CommandKind::Withdraw.command_type(),
+            br_notifier_contract::withdraw_command_type()
+        );
+    }
+
+    #[test]
+    fn the_deliver_durable_keeps_its_1_0_name_and_withdraw_gets_its_own() {
+        assert_eq!(
+            DELIVER_DURABLE, "svc-notifier",
+            "renaming the deliver durable would replay or skip every deliver command on upgrade"
+        );
+        assert_ne!(WITHDRAW_DURABLE, DELIVER_DURABLE);
     }
 
     #[test]

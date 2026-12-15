@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "br-notifier-contract"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "br-core-integration",
  "serde",
@@ -471,13 +471,14 @@ dependencies = [
 
 [[package]]
 name = "br-notifier-publisher"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "br-core-integration",
  "br-notifier-contract",
  "br-test-harness",
  "br-util-nats-fabric",
  "chrono",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",
@@ -3460,7 +3461,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "svc-notifier"
-version = "1.0.8"
+version = "1.1.0"
 dependencies = [
  "async-graphql",
  "axum",

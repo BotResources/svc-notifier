@@ -8,6 +8,30 @@ It is versioned independently of the `svc-notifier` service crate.
 
 ## [Unreleased]
 
+## 0.6.0 - 2026-12-15
+
+### Added
+
+- **`WithdrawNotification { source_event_id }`** — the v1 withdraw command.
+  It removes every notification of that source event, for every recipient,
+  read or unread, and keeps the source event withdrawn: a deliver of it that
+  arrives later (late or replayed) creates nothing. Withdrawing again, or
+  withdrawing a source event that was never delivered, is accepted and
+  announces nothing. Wire: `{"source_event_id": "<uuid>"}`, pinned by a
+  round-trip test.
+- **`withdraw_coords()`** — the typed `CommandCoords` of the command: receiver
+  `notifier`, aggregate `notification`, verb `withdraw`, version `1`. The
+  Fabric renders them to `integration.cmd.notifier.notification.withdraw.v1`
+  on the `INTEGRATION_CMD` stream. Segment constants `WITHDRAW_RECEIVER`,
+  `WITHDRAW_AGGREGATE` (the same values as the deliver ones), `WITHDRAW_VERB`,
+  `WITHDRAW_VERSION`.
+- **`withdraw_command_type()`** — the envelope `command_type`,
+  `notification.withdraw`, derived from the same constants as the
+  coordinates.
+
+Additive: `DeliverNotification`, `deliver_coords()` and the deliver subject
+do not change.
+
 ## 0.5.0 - 2026-12-09
 
 ### Changed

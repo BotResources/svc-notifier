@@ -1,16 +1,17 @@
 [package]
 name = "br-notifier-publisher"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.94"
 license = "Apache-2.0"
-description = "Producer kit for svc-notifier: publishes a typed DeliverNotification as an integration command over the real br-util-nats-fabric on the deliver coordinates."
+description = "Producer kit for svc-notifier: publishes a typed DeliverNotification or WithdrawNotification as an integration command over the real br-util-nats-fabric on its coordinates."
 repository = "https://github.com/BotResources/svc-notifier"
 
 [dependencies]
-br-notifier-contract = { path = "../br-notifier-contract", version = "0.5.0" }
+br-notifier-contract = { path = "../br-notifier-contract", version = "0.6.0" }
 br-util-nats-fabric = { git = "https://github.com/BotResources/br-rust-common", package = "br-util-nats-fabric", tag = "br-util-nats-fabric/v0.1.0", version = "0.1.0" }
 
+serde = "1"
 thiserror = "2"
 uuid = { version = "1", features = ["v7"] }
 chrono = "0.4"
